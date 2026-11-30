@@ -46,6 +46,41 @@ func waitForFile(t *testing.T, path string, timeout time.Duration) {
 	t.Fatalf("timed out waiting for %s", path)
 }
 
+// testStoreDir creates a clean directory outside the OS temporary directory
+// so the storage-location gate accepts it; t.TempDir() is under %TEMP% and is
+// rejected by design. The directory is removed by t.Cleanup, and the name
+// pattern is gitignored as a backstop.
+func testStoreDir(t *testing.T) string {
+	t.Helper()
+	base, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	dir, err := os.MkdirTemp(base, ".client-store-test-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+// requireWindowsStore skips tests that need the Windows-only storage-location
+// gate and host-exclusive lock to actually run.
+func requireWindowsStore(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		t.Skip("storage-location validation is Windows-specific")
+	}
+}
+
+// uncPath builds a Windows UNC path (\\server\share\part...) without
+// hardcoding backslash escapes in test literals.
+func uncPath(server, share string, parts ...string) string {
+	sep := string(filepath.Separator)
+	root := sep + sep + server + sep + share
+	return filepath.Join(append([]string{root}, parts...)...)
+}
+
 func TestDefaultDir(t *testing.T) {
 	got := DefaultDir()
 	if base := os.Getenv("LOCALAPPDATA"); base != "" {
@@ -61,7 +96,8 @@ func TestDefaultDir(t *testing.T) {
 }
 
 func TestOpenCloseSingleHost(t *testing.T) {
-	dir := t.TempDir()
+	requireWindowsStore(t)
+	dir := testStoreDir(t)
 	foreign := filepath.Join(dir, "other.txt")
 	if err := os.WriteFile(foreign, []byte("foreign"), 0o600); err != nil {
 		t.Fatalf("WriteFile(foreign): %v", err)
@@ -103,7 +139,7 @@ func TestDualHostExclusion(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("host-exclusive CreateFileW(share=0) is Windows-specific")
 	}
-	dir := t.TempDir()
+	dir := testStoreDir(t)
 	s, _, err := Open(dir)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -145,7 +181,8 @@ func TestHelperOpenStore(t *testing.T) {
 }
 
 func TestGetNotFound(t *testing.T) {
-	dir := t.TempDir()
+	requireWindowsStore(t)
+	dir := testStoreDir(t)
 	s, _, err := Open(dir)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -157,7 +194,8 @@ func TestGetNotFound(t *testing.T) {
 }
 
 func TestGetClosedReturnsErrClosed(t *testing.T) {
-	dir := t.TempDir()
+	requireWindowsStore(t)
+	dir := testStoreDir(t)
 	s, _, err := Open(dir)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -171,7 +209,8 @@ func TestGetClosedReturnsErrClosed(t *testing.T) {
 }
 
 func TestGetReadErrorIsDistinct(t *testing.T) {
-	dir := t.TempDir()
+	requireWindowsStore(t)
+	dir := testStoreDir(t)
 	s, _, err := Open(dir)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -193,7 +232,8 @@ func TestGetReadErrorIsDistinct(t *testing.T) {
 }
 
 func TestReopenAfterCleanCloseReadsData(t *testing.T) {
-	dir := t.TempDir()
+	requireWindowsStore(t)
+	dir := testStoreDir(t)
 	s, _, err := Open(dir)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -220,7 +260,8 @@ func TestReopenAfterCleanCloseReadsData(t *testing.T) {
 }
 
 func TestReopenAfterCrashRecognizesUnclean(t *testing.T) {
-	dir := t.TempDir()
+	requireWindowsStore(t)
+	dir := testStoreDir(t)
 	ready := filepath.Join(dir, "helper.ready")
 
 	// A helper process opens the store, commits a write, and is then
@@ -283,7 +324,8 @@ func TestHelperOpenPutAndHold(t *testing.T) {
 }
 
 func TestUncommittedRolledBackAfterCrash(t *testing.T) {
-	dir := t.TempDir()
+	requireWindowsStore(t)
+	dir := testStoreDir(t)
 
 	// Phase 1: commit one row and close cleanly.
 	s, _, err := Open(dir)
@@ -363,7 +405,8 @@ func TestHelperUncommittedAndHold(t *testing.T) {
 }
 
 func TestIncompatibleFormatRejected(t *testing.T) {
-	dir := t.TempDir()
+	requireWindowsStore(t)
+	dir := testStoreDir(t)
 	path := filepath.Join(dir, dbFileName)
 	if err := os.WriteFile(path, []byte("this is not a sqlite database"), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
@@ -387,7 +430,8 @@ func TestIncompatibleFormatRejected(t *testing.T) {
 }
 
 func TestForeignApplicationIDRejected(t *testing.T) {
-	dir := t.TempDir()
+	requireWindowsStore(t)
+	dir := testStoreDir(t)
 	path := filepath.Join(dir, dbFileName)
 	// A valid SQLite database that is not ours: application_id is left 0.
 	rawExec(t, path, "CREATE TABLE t(x)")
@@ -399,7 +443,8 @@ func TestForeignApplicationIDRejected(t *testing.T) {
 }
 
 func TestIncompatibleVersionRejected(t *testing.T) {
-	dir := t.TempDir()
+	requireWindowsStore(t)
+	dir := testStoreDir(t)
 	path := filepath.Join(dir, dbFileName)
 	// Our application_id but an unsupported schema version.
 	rawExec(t, path,
@@ -414,7 +459,8 @@ func TestIncompatibleVersionRejected(t *testing.T) {
 }
 
 func TestMissingEntriesTableRejected(t *testing.T) {
-	dir := t.TempDir()
+	requireWindowsStore(t)
+	dir := testStoreDir(t)
 	s, _, err := Open(dir)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -431,7 +477,8 @@ func TestMissingEntriesTableRejected(t *testing.T) {
 }
 
 func TestWriteFailureLeavesOldDataIntact(t *testing.T) {
-	dir := t.TempDir()
+	requireWindowsStore(t)
+	dir := testStoreDir(t)
 	s, _, err := Open(dir)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -466,7 +513,8 @@ func TestWriteFailureLeavesOldDataIntact(t *testing.T) {
 }
 
 func TestCorruptionRejectedNoRebuild(t *testing.T) {
-	dir := t.TempDir()
+	requireWindowsStore(t)
+	dir := testStoreDir(t)
 	s, _, err := Open(dir)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -512,5 +560,75 @@ func TestCorruptionRejectedNoRebuild(t *testing.T) {
 	}
 	if len(after) == 0 {
 		t.Fatalf("corrupted database was emptied")
+	}
+}
+
+func TestValidateLocationDefaultDir(t *testing.T) {
+	requireWindowsStore(t)
+	if err := validateLocation(DefaultDir()); err != nil {
+		t.Fatalf("validateLocation(DefaultDir) = %v, want nil", err)
+	}
+}
+
+func TestOpenTemporaryLocationRejectedNoSideEffects(t *testing.T) {
+	requireWindowsStore(t)
+	base := filepath.Join(os.TempDir(), "vera-client-location-check")
+	dir := filepath.Join(base, "store")
+	_ = os.RemoveAll(base)
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+
+	_, _, err := Open(dir)
+	if !errors.Is(err, ErrUnsupportedLocation) {
+		t.Fatalf("expected ErrUnsupportedLocation, got %v", err)
+	}
+	var le *LocationError
+	if !errors.As(err, &le) {
+		t.Fatalf("expected *LocationError, got %T", err)
+	}
+	if !strings.Contains(le.Reason, "temporary/unsupported location") {
+		t.Fatalf("reason = %q, want it to mention temporary/unsupported location", le.Reason)
+	}
+	if _, statErr := os.Stat(base); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("Open created the rejected directory tree: %v", statErr)
+	}
+}
+
+func TestOpenNetworkPathRejected(t *testing.T) {
+	requireWindowsStore(t)
+	dir := uncPath("server", "share", "client")
+	_, _, err := Open(dir)
+	if !errors.Is(err, ErrUnsupportedLocation) {
+		t.Fatalf("expected ErrUnsupportedLocation, got %v", err)
+	}
+	var le *LocationError
+	if !errors.As(err, &le) {
+		t.Fatalf("expected *LocationError, got %T", err)
+	}
+	if !strings.Contains(le.Reason, "network path") {
+		t.Fatalf("reason = %q, want it to mention network path", le.Reason)
+	}
+}
+
+func TestOpenCloudSyncPathRejectedNoSideEffects(t *testing.T) {
+	requireWindowsStore(t)
+	base := testStoreDir(t)
+	t.Setenv("OneDrive", base)
+	t.Setenv("OneDriveConsumer", "")
+	t.Setenv("OneDriveCommercial", "")
+	dir := filepath.Join(base, "store")
+
+	_, _, err := Open(dir)
+	if !errors.Is(err, ErrUnsupportedLocation) {
+		t.Fatalf("expected ErrUnsupportedLocation, got %v", err)
+	}
+	var le *LocationError
+	if !errors.As(err, &le) {
+		t.Fatalf("expected *LocationError, got %T", err)
+	}
+	if !strings.Contains(le.Reason, "cloud-synced") {
+		t.Fatalf("reason = %q, want it to mention cloud-synced", le.Reason)
+	}
+	if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("Open created the rejected directory: %v", statErr)
 	}
 }
