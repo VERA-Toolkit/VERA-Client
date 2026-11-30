@@ -4,12 +4,13 @@ User-facing client and local-host scaffold.
 
 ## Status
 
-Local Go bootstrap only. No service, runtime, authorization, persistence or UI is implemented.
-The public/private release boundary must be confirmed before pushing implementation or internal contracts.
+Local Go bootstrap plus the SQLite-backed client store. No service, runtime,
+authorization, endpoint or UI is implemented. The public/private release boundary
+must be confirmed before pushing further internal contracts.
 
 ## Requirements and checks
 
-- Go 1.27.4; no external Go dependencies.
+- Go 1.27.4.
 - Module: `github.com/VERA-Toolkit/VERA-Client` (repository path casing is intentional).
 - From MSYS2 UCRT64 or another Bash-capable development shell:
 
@@ -18,14 +19,61 @@ bash scripts/check.sh
 ```
 
 The checks use shared user Go caches and run with GOWORK=off and GOTOOLCHAIN=local.
-Packages currently have no business tests; `[no test files]` is expected and is not feature acceptance.
-The CI file is a local draft, not an executed remote check.
 
-## Package placeholders
+## Dependencies
 
-- Root library package only; executable/service design belongs to implementation work.
+The store uses one pinned runtime dependency, `modernc.org/sqlite v1.63.0`
+(pure Go, BSD-style license), chosen in the driver evaluation under `docs/`.
+No CGO driver is used. The version is locked in `go.mod`/`go.sum`.
 
-No extra framework, endpoint, domain model or cross-repository dependency is implied by this layout.
+## Package layout
+
+- Root library package only: it provides the local client store. Executable/service
+  design belongs to implementation work.
+
+## Local store
+
+The root package exposes a small SQLite-backed key-value store whose lifecycle is
+serialized by a host-exclusive lock. It writes only under the platform runtime data
+directory, `%LOCALAPPDATA%\VERA\client` on Windows, and never writes inside the
+repository directory. The database file `store.db` and its `-wal`/`-shm` companions
+are managed together in the same directory.
+
+Guarantees and behavior:
+
+- **Single host open/close.** Opening creates the directory and database as needed;
+  closing checkpoints the WAL, closes the connection, removes only the store's own
+  session marker, and releases the lock. It never deletes the database file or any
+  file that belongs to another process.
+- **Host exclusivity.** `host.lock` is opened with an exclusive Windows file handle
+  (`CreateFileW` with a share mode of zero). A second process that tries to open the
+  same directory is rejected with a readable error naming the failing call and the
+  Windows error code; it does not panic or silently succeed. A named mutex is not
+  used as the exclusivity criterion.
+- **SQLite transactions.** Writes use real SQLite transactions; a failed write rolls
+  back and leaves no partial row. Reads go through the SQLite read path.
+- **Reopen recovery.** After a clean close the store reopens and reads existing data.
+  If a previous process exited without a clean close, the reopen reports that the
+  previous session was unclean and leaves existing data intact; it does not evict the
+  unclosed state or clear corruption.
+- **Format and version rejection.** The database is identified by SQLite's own
+  `application_id` and `user_version` header fields. An unknown id or an unsupported
+  version is rejected explicitly; the file is never repaired, rewritten or downgraded.
+- **Write failure safety.** Writes commit through SQLite transactions. A write failure
+  (including SQLite's full-database error) leaves the previous data intact and returns
+  a clear error.
+- **Corruption detection.** Opening runs SQLite `integrity_check`; a corrupted database
+  produces an explicit error and is never silently rebuilt or emptied.
+
+Boundaries of these guarantees:
+
+- **Power loss is not promised.** The crash tests use a force-killed process as evidence
+  of a process crash only. Commits use SQLite's transactional path with `synchronous=FULL`
+  (fsync at commit), but durability across power failure is not claimed or tested.
+- **Exclusivity can be bypassed.** The exclusivity criterion is the `host.lock` file
+  handle. If another program opens the database file directly, ignoring the lock, the
+  store degrades to SQLite's own integrity and transaction checks rather than an
+  absolute guarantee of exclusivity.
 
 ## License
 
