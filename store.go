@@ -34,6 +34,8 @@ var (
 	ErrDiskFull = errors.New("client store: database or disk is full")
 	// ErrClosed is returned for use of a store after Close.
 	ErrClosed = errors.New("client store: store is closed")
+	// ErrNotFound is returned by Get when the key does not exist.
+	ErrNotFound = errors.New("client store: key not found")
 )
 
 // LockError reports a failed host-exclusive lock acquisition.
@@ -132,17 +134,21 @@ func Open(dir string) (s *Store, info OpenInfo, err error) {
 		if version != storeUserVersion {
 			return nil, OpenInfo{}, fmt.Errorf("%w: got %d, want %d", ErrIncompatibleVersion, version, storeUserVersion)
 		}
-		mode, err := readJournalMode(db)
-		if err != nil {
-			return nil, OpenInfo{}, err
-		}
-		if mode != "wal" {
-			return nil, OpenInfo{}, fmt.Errorf("client store: journal mode is %q, want %q", mode, "wal")
-		}
-	} else {
-		if err := initSchema(db); err != nil {
-			return nil, OpenInfo{}, err
-		}
+	} else if err := initSchema(db); err != nil {
+		return nil, OpenInfo{}, err
+	}
+
+	mode, err := readJournalMode(db)
+	if err != nil {
+		return nil, OpenInfo{}, err
+	}
+	if mode != "wal" {
+		return nil, OpenInfo{}, fmt.Errorf("client store: journal mode is %q, want %q", mode, "wal")
+	}
+	if ok, err := hasEntriesTable(db); err != nil {
+		return nil, OpenInfo{}, err
+	} else if !ok {
+		return nil, OpenInfo{}, fmt.Errorf("%w: required entries table is missing", ErrCorrupt)
 	}
 
 	if _, err := db.Exec("PRAGMA synchronous=FULL"); err != nil {
@@ -184,20 +190,22 @@ func (s *Store) Close() error {
 	return firstErr
 }
 
-// Get returns a copy of the value stored under key (not-found on read error).
-func (s *Store) Get(key string) ([]byte, bool) {
+// Get returns a copy of the value stored under key. It returns ErrNotFound
+// when the key is absent, ErrClosed after Close, and a wrapped read error for
+// any other failure.
+func (s *Store) Get(key string) ([]byte, error) {
 	if s.closed {
-		return nil, false
+		return nil, ErrClosed
 	}
 	var value []byte
 	err := s.db.QueryRow("SELECT value FROM entries WHERE key = ?", key).Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, false
+		return nil, ErrNotFound
 	}
 	if err != nil {
-		return nil, false
+		return nil, fmt.Errorf("client store: read %q: %w", key, classifyDBError(err))
 	}
-	return append([]byte(nil), value...), true
+	return append([]byte(nil), value...), nil
 }
 
 // Put stores value under key inside a real SQLite transaction; a failed write
@@ -222,20 +230,27 @@ func (s *Store) Put(key string, value []byte) error {
 }
 
 func initSchema(db *sql.DB) error {
+	// journal_mode cannot be changed inside a transaction.
 	var mode string
 	if err := db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode); err != nil {
 		return classifyDBError(err)
 	}
-	if _, err := db.Exec(fmt.Sprintf("PRAGMA application_id=%d", storeAppID)); err != nil {
+
+	tx, err := db.Begin()
+	if err != nil {
 		return classifyDBError(err)
 	}
-	if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version=%d", storeUserVersion)); err != nil {
+	defer tx.Rollback()
+	if _, err := tx.Exec(fmt.Sprintf("PRAGMA application_id=%d", storeAppID)); err != nil {
 		return classifyDBError(err)
 	}
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS entries (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID`); err != nil {
+	if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version=%d", storeUserVersion)); err != nil {
 		return classifyDBError(err)
 	}
-	return nil
+	if _, err := tx.Exec(`CREATE TABLE entries (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID`); err != nil {
+		return classifyDBError(err)
+	}
+	return classifyDBError(tx.Commit())
 }
 
 func readHeaderInts(db *sql.DB) (appID, version int, err error) {
@@ -254,6 +269,15 @@ func readJournalMode(db *sql.DB) (string, error) {
 		return "", classifyDBError(err)
 	}
 	return mode, nil
+}
+
+func hasEntriesTable(db *sql.DB) (bool, error) {
+	var n int
+	err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='entries'`).Scan(&n)
+	if err != nil {
+		return false, classifyDBError(err)
+	}
+	return n > 0, nil
 }
 
 func checkIntegrity(db *sql.DB) error {

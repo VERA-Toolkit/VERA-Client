@@ -144,6 +144,54 @@ func TestHelperOpenStore(t *testing.T) {
 	fmt.Println("OPEN_OK")
 }
 
+func TestGetNotFound(t *testing.T) {
+	dir := t.TempDir()
+	s, _, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	if _, err := s.Get("missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+}
+
+func TestGetClosedReturnsErrClosed(t *testing.T) {
+	dir := t.TempDir()
+	s, _, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := s.Get("any"); !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected ErrClosed, got %v", err)
+	}
+}
+
+func TestGetReadErrorIsDistinct(t *testing.T) {
+	dir := t.TempDir()
+	s, _, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	// Inject a real read failure by closing the SQLite connection underneath
+	// the store. s.closed stays false, so Get must surface a read error that
+	// is neither ErrNotFound nor ErrClosed.
+	if err := s.db.Close(); err != nil {
+		t.Fatalf("db.Close: %v", err)
+	}
+	defer s.Close() // best-effort cleanup; the connection is already closed
+	_, err = s.Get("any")
+	if err == nil {
+		t.Fatalf("expected a read error, got nil")
+	}
+	if errors.Is(err, ErrNotFound) || errors.Is(err, ErrClosed) {
+		t.Fatalf("read error collapsed into a domain error: %v", err)
+	}
+}
+
 func TestReopenAfterCleanCloseReadsData(t *testing.T) {
 	dir := t.TempDir()
 	s, _, err := Open(dir)
@@ -165,9 +213,9 @@ func TestReopenAfterCleanCloseReadsData(t *testing.T) {
 	if info.RecoveredUnclean {
 		t.Fatalf("clean close reported as unclean: %+v", info)
 	}
-	v, ok := s2.Get("name")
-	if !ok || string(v) != "vera" {
-		t.Fatalf("existing data not read after reopen: ok=%v value=%q", ok, v)
+	v, err := s2.Get("name")
+	if err != nil || string(v) != "vera" {
+		t.Fatalf("existing data not read after reopen: err=%v value=%q", err, v)
 	}
 }
 
@@ -200,9 +248,9 @@ func TestReopenAfterCrashRecognizesUnclean(t *testing.T) {
 	if !info.RecoveredUnclean {
 		t.Fatalf("expected RecoveredUnclean after crash, got %+v", info)
 	}
-	v, ok := s.Get("name")
-	if !ok || string(v) != "vera" {
-		t.Fatalf("committed data lost after crash: ok=%v value=%q", ok, v)
+	v, err := s.Get("name")
+	if err != nil || string(v) != "vera" {
+		t.Fatalf("committed data lost after crash: err=%v value=%q", err, v)
 	}
 }
 
@@ -274,11 +322,11 @@ func TestUncommittedRolledBackAfterCrash(t *testing.T) {
 	if !info.RecoveredUnclean {
 		t.Fatalf("expected RecoveredUnclean after crash, got %+v", info)
 	}
-	if v, ok := s2.Get("committed"); !ok || string(v) != "yes" {
-		t.Fatalf("committed row lost: ok=%v value=%q", ok, v)
+	if v, err := s2.Get("committed"); err != nil || string(v) != "yes" {
+		t.Fatalf("committed row lost: err=%v value=%q", err, v)
 	}
-	if _, ok := s2.Get("uncommitted"); ok {
-		t.Fatalf("uncommitted row survived the crash")
+	if _, err := s2.Get("uncommitted"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("uncommitted row survived the crash or wrong error: %v", err)
 	}
 }
 
@@ -365,6 +413,23 @@ func TestIncompatibleVersionRejected(t *testing.T) {
 	}
 }
 
+func TestMissingEntriesTableRejected(t *testing.T) {
+	dir := t.TempDir()
+	s, _, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	rawExec(t, filepath.Join(dir, dbFileName), "DROP TABLE entries")
+
+	_, _, err = Open(dir)
+	if !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("expected ErrCorrupt for missing entries table, got %v", err)
+	}
+}
+
 func TestWriteFailureLeavesOldDataIntact(t *testing.T) {
 	dir := t.TempDir()
 	s, _, err := Open(dir)
@@ -392,11 +457,11 @@ func TestWriteFailureLeavesOldDataIntact(t *testing.T) {
 		t.Fatalf("expected ErrDiskFull, got %v", err)
 	}
 
-	if _, ok := s.Get("big"); ok {
-		t.Fatalf("failed write left the new row behind")
+	if _, err := s.Get("big"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("failed write left the new row behind or wrong error: %v", err)
 	}
-	if v, ok := s.Get("keep"); !ok || string(v) != "old" {
-		t.Fatalf("old data lost after failed write: ok=%v value=%q", ok, v)
+	if v, err := s.Get("keep"); err != nil || string(v) != "old" {
+		t.Fatalf("old data lost after failed write: err=%v value=%q", err, v)
 	}
 }
 

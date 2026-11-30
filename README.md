@@ -22,9 +22,21 @@ The checks use shared user Go caches and run with GOWORK=off and GOTOOLCHAIN=loc
 
 ## Dependencies
 
-The store uses one pinned runtime dependency, `modernc.org/sqlite v1.63.0`
-(pure Go, BSD-style license), chosen in the driver evaluation under `docs/`.
-No CGO driver is used. The version is locked in `go.mod`/`go.sum`.
+The store uses one direct runtime dependency, `modernc.org/sqlite v1.63.0`
+(pure Go, no CGO; BSD-style driver license, embeds public-domain SQLite), chosen
+in the driver evaluation under `docs/`. The version is pinned in
+`go.mod`/`go.sum`.
+
+Indirect dependencies (9, all pinned):
+
+- BSD-style: `modernc.org/libc`, `modernc.org/mathutil`, `modernc.org/memory`,
+  `golang.org/x/sys`, `github.com/google/uuid`, `github.com/remyoudompheng/bigfft`.
+- MIT: `github.com/dustin/go-humanize`, `github.com/mattn/go-isatty`,
+  `github.com/ncruces/go-strftime`.
+
+Build/verify cost: no CGO or extra toolchain; the driver compiles from generated
+Go sources, so the first build compiles a large dependency tree (slow first run,
+cached afterwards). `scripts/check.sh` runs gofmt, vet, test and build.
 
 ## Package layout
 
