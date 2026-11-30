@@ -84,14 +84,19 @@ func (s *Store) dbPath() string      { return filepath.Join(s.dir, dbFileName) }
 func (s *Store) sessionPath() string { return filepath.Join(s.dir, sessionFileName) }
 
 // Open opens the store under dir, creating the directory and database as
-// needed. It acquires host.lock first; a foreign or corrupted database is
-// rejected, never repaired.
+// needed. It first rejects unsupported storage locations (network paths,
+// temporary directories, virtual or ram disks) before creating anything, then
+// acquires host.lock; a foreign or corrupted database is rejected, never
+// repaired.
 func Open(dir string) (s *Store, info OpenInfo, err error) {
 	if dir == "" {
 		dir = DefaultDir()
 	}
 	abs, err := filepath.Abs(dir)
 	if err != nil {
+		return nil, OpenInfo{}, err
+	}
+	if err := validateLocation(abs); err != nil {
 		return nil, OpenInfo{}, err
 	}
 	if err := os.MkdirAll(abs, 0o700); err != nil {
