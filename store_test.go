@@ -608,3 +608,27 @@ func TestOpenNetworkPathRejected(t *testing.T) {
 		t.Fatalf("reason = %q, want it to mention network path", le.Reason)
 	}
 }
+
+func TestOpenCloudSyncPathRejectedNoSideEffects(t *testing.T) {
+	requireWindowsStore(t)
+	base := testStoreDir(t)
+	t.Setenv("OneDrive", base)
+	t.Setenv("OneDriveConsumer", "")
+	t.Setenv("OneDriveCommercial", "")
+	dir := filepath.Join(base, "store")
+
+	_, _, err := Open(dir)
+	if !errors.Is(err, ErrUnsupportedLocation) {
+		t.Fatalf("expected ErrUnsupportedLocation, got %v", err)
+	}
+	var le *LocationError
+	if !errors.As(err, &le) {
+		t.Fatalf("expected *LocationError, got %T", err)
+	}
+	if !strings.Contains(le.Reason, "cloud-synced") {
+		t.Fatalf("reason = %q, want it to mention cloud-synced", le.Reason)
+	}
+	if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("Open created the rejected directory: %v", statErr)
+	}
+}

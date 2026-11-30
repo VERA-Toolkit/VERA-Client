@@ -51,6 +51,36 @@ directory, `%LOCALAPPDATA%\VERA\client` on Windows, and never writes inside the
 repository directory. The database file `store.db` and its `-wal`/`-shm` companions
 are managed together in the same directory.
 
+### Storage location validation
+
+`Open` rejects the store location before creating the directory, the lock file
+or the database. Rejection returns `ErrUnsupportedLocation` (a `*LocationError`
+carries the reason) and writes nothing:
+
+- network paths: UNC paths (`\\server\share\...`) and mapped network drives;
+- the OS temporary directory and any path under it;
+- cloud-synced directories when a known sync-provider path is configured
+  (`OneDrive`, `OneDriveConsumer`, `OneDriveCommercial`) and the target path is
+  under it; this is a read-only path comparison, not a complete detector of
+  every sync product;
+- removable drives, ram disks, and read-only optical media;
+- volumes whose type cannot be determined.
+
+This validation is implemented on Windows only. On every other platform
+`location_unsupported.go` rejects all locations explicitly, so the store does
+not open there.
+
+A `nil` result from the check means only that none of those rejection
+conditions matched. It is not a claim that the location is supported or that
+durability and locking on that volume have been verified. Reparse points
+(junctions, symlinks, cloud redirects) are not inspected and are not, by
+themselves, a rejection condition.
+
+The store tests guard the Windows-only behavior with `requireWindowsStore`,
+which skips them on non-Windows. Those skips are not coverage: the ubuntu CI
+job compiles and runs the test binary but exercises no store behavior for this
+package.
+
 Guarantees and behavior:
 
 - **Single host open/close.** Opening creates the directory and database as needed;
@@ -81,7 +111,8 @@ Boundaries of these guarantees:
 
 - **Power loss is not promised.** The crash tests use a force-killed process as evidence
   of a process crash only. Commits use SQLite's transactional path with `synchronous=FULL`
-  (fsync at commit), but durability across power failure is not claimed or tested.
+  (fsync at commit). Durability across power failure is outside the current scope and is
+  not claimed or tested.
 - **Exclusivity can be bypassed.** The exclusivity criterion is the `host.lock` file
   handle. If another program opens the database file directly, ignoring the lock, the
   store degrades to SQLite's own integrity and transaction checks rather than an
