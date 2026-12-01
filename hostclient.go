@@ -239,6 +239,11 @@ func (c *HostClient) do(ctx context.Context, method string, u *url.URL, body []b
 	return resp.StatusCode, raw, nil
 }
 
+// statusClientClosedRequest is the non-standard 499 some servers use when the
+// client (or an intermediary) closed the connection before the answer was
+// written. It is never proof that the input was not admitted.
+const statusClientClosedRequest = 499
+
 // conflictReasons is the closed set that makes a 409 a refusal of this
 // attempt. A 409 is not blanket-refused: it can also mean that an admission
 // record already exists for this identity, and that record is what a
@@ -254,16 +259,21 @@ var conflictReasons = map[string]bool{
 // it. The decision is made by the status class, never by the wording of a body
 // alone:
 //
-//   - a 4xx answer is a definite refusal. The peer rejected the request itself
-//     and processed nothing: 400 malformed, missing or invalid (for example
-//     `invalid_request` + `missing_identity`), 401/403 not permitted, 422
-//     unsupported. A body word cannot make a 4xx any less final, and an
-//     unreadable 4xx body is still a refusal, so a rejected request is recorded
-//     as failed instead of waiting for a receipt that cannot exist.
-//   - a 409 conflict is the one 4xx that needs its closed reason: when the body
-//     names one, this attempt was not admitted and it is a refusal; otherwise an
-//     admission record may already exist for the identity and must be
-//     reconciled.
+//   - a 4xx answer is a definite refusal, except 408 and 499. The peer rejected
+//     the request itself and processed nothing: 400 malformed, missing or
+//     invalid (for example `invalid_request` + `missing_identity`), 401/403 not
+//     permitted, 422 unsupported. A body word cannot make such a 4xx any less
+//     final, and an unreadable body is still a refusal, so a rejected request is
+//     recorded as failed instead of waiting for a receipt that cannot exist.
+//   - 408 Request Timeout and the non-standard 499 are the two 4xx answers that
+//     are not proof of non-admission: the peer can send them after it has
+//     received the request (the read timed out, or the client or an intermediary
+//     closed the exchange before the answer was written). The input may already
+//     have been admitted, so they stay unknown and are reconciled by identity.
+//   - a 409 conflict is the other 4xx that needs its closed reason: when the
+//     body names one, this attempt was not admitted and it is a refusal;
+//     otherwise an admission record may already exist for the identity and must
+//     be reconciled.
 //   - a 429 is always a definite refusal: the status is reserved for
 //     capacity_denied and resource_denied, so it is final even without a body.
 //   - a 5xx answer is never proof of non-admission: 503 recording or
@@ -280,6 +290,10 @@ func refusalFor(status int, failure errorBody) (string, bool) {
 		return "", false
 	}
 	switch status {
+	case http.StatusRequestTimeout, statusClientClosedRequest:
+		// The answer arrived after the exchange stopped being conclusive, so it
+		// says nothing about whether the input was admitted.
+		return "", false
 	case http.StatusConflict:
 		if !conflictReasons[failure.Reason] && !conflictReasons[failure.Error] {
 			return "", false

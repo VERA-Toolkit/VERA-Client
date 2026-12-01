@@ -159,6 +159,22 @@ func TestClassifyAdmit(t *testing.T) {
 			want:   AdmitRefused,
 		},
 		{
+			// 408 can arrive after the request was received: the read timed out,
+			// so it proves nothing about admission.
+			name:   "408 request timeout",
+			status: http.StatusRequestTimeout,
+			body:   `{"error":"invalid_request","reason":"missing_identity"}`,
+			want:   AdmitIndeterminate,
+		},
+		{
+			// 499 is the non-standard "client closed request", sent when the
+			// exchange ended before an answer was written.
+			name:   "499 client closed request",
+			status: statusClientClosedRequest,
+			body:   ``,
+			want:   AdmitIndeterminate,
+		},
+		{
 			name:   "409 without a conflict reason is not blanket-refused",
 			status: http.StatusConflict,
 			body:   `{"error":"something_else"}`,
@@ -279,6 +295,12 @@ func TestClassifyLookup(t *testing.T) {
 			status: http.StatusForbidden,
 			body:   `{"error":"denied","reason":"denied"}`,
 			want:   LookupRefused,
+		},
+		{
+			name:   "408 request timeout",
+			status: http.StatusRequestTimeout,
+			body:   ``,
+			want:   LookupIndeterminate,
 		},
 		{
 			name:   "400 invalid_request",

@@ -607,6 +607,60 @@ func TestSenderBadRequestIsFailed(t *testing.T) {
 	}
 }
 
+// TestSenderTimeoutStaysUnknown is the review fix for 408 and 499: both can
+// arrive after the peer received the request, so neither proves non-admission.
+// They must become unknown and be reconciled by exactly one lookup, never
+// failed with zero lookups.
+func TestSenderTimeoutStaysUnknown(t *testing.T) {
+	cases := map[string]int{
+		"408 request timeout": http.StatusRequestTimeout,
+		"499 client closed":   statusClientClosedRequest,
+	}
+	for name, status := range cases {
+		t.Run(name, func(t *testing.T) {
+			host := newTestHost(t)
+			sender, store := newTestSender(t, host)
+			host.answer(
+				status,
+				"",
+				http.StatusNotFound,
+				`{"kind":"session-input","found":false,"gap":{"reason":"unknown","scope":"record"}}`,
+			)
+
+			rec, err := sender.Send(context.Background(), testSendRequest())
+			if err != nil {
+				t.Fatalf("Send: %v", err)
+			}
+			if rec.State != StateUnknown {
+				t.Fatalf("state = %q, want %q (last error: %s)", rec.State, StateUnknown, rec.LastError)
+			}
+			if len(rec.Receipt) != 0 {
+				t.Fatalf("unknown association kept a receipt: %s", rec.Receipt)
+			}
+			// Exactly one lookup, never zero: a timeout does not prove that
+			// nothing was admitted, so the receipt must be sought by identity.
+			if admits, lookups := host.counts(); admits != 1 || lookups != 1 {
+				t.Fatalf("host received %d admissions and %d lookups, want one of each", admits, lookups)
+			}
+			if want := "lookup gap: unknown/record"; rec.LastError != want {
+				t.Fatalf("last error = %q, want %q", rec.LastError, want)
+			}
+			stored := storedAssociation(t, store, "op-1")
+			if stored["state"] != string(StateUnknown) {
+				t.Fatalf("stored state = %v, want %q: a timeout must not be recorded as failed", stored["state"], StateUnknown)
+			}
+
+			// Replaying only reconciles again: no resend.
+			if _, err := sender.Send(context.Background(), testSendRequest()); err != nil {
+				t.Fatalf("second Send: %v", err)
+			}
+			if admits, lookups := host.counts(); admits != 1 || lookups != 2 {
+				t.Fatalf("second Send received %d admissions and %d lookups, want one admission and two lookups", admits, lookups)
+			}
+		})
+	}
+}
+
 // TestSenderCapacityDeniedIsFailed covers 429 capacity/resource denial: it is a
 // definite refusal, so the association is failed, no lookup is owed, and the
 // identity is not sent again.

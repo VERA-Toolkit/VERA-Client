@@ -182,29 +182,47 @@ admit** this input, or do we merely **not know** the outcome? The answer is
 decided by the **status class**, never by a word in the body alone:
 
 - **Definite refusal** (recorded `failed`, no receipt can exist, no lookup is
-  owed): **any 4xx** answer. The peer rejected the request itself and processed
-  nothing — 400 malformed, missing or invalid (the development host's
+  owed): **any 4xx except 408 and 499**. The peer rejected the request itself and
+  processed nothing — 400 malformed, missing or invalid (the development host's
   `invalid_request` with reasons such as `missing_identity` or `invalid_json`),
   401/403 not permitted, 422 unsupported. A 4xx body only labels the refusal, so
-  an unreadable 4xx body is still a refusal, and a rejected request is never left
+  an unreadable body is still a refusal, and a rejected request is never left
   waiting in `unknown` for a receipt that cannot exist.
-- **409 conflict is the one 4xx that needs its closed reason.** When the body
-  names `conflict`, `binding_conflict` or `position_conflict`, this attempt was
-  not admitted and it is a refusal. Otherwise an admission record may already
-  exist for the identity and must be reconciled instead of being overwritten with
-  a failure.
+- **408 Request Timeout and 499 are not refusals.** Both can arrive after the
+  peer received the request: the read timed out, or the client or an
+  intermediary closed the exchange before the answer was written. Neither proves
+  the input was not admitted, so they are recorded `unknown` and reconciled by
+  one identity lookup, exactly like a 5xx.
+- **409 conflict needs its closed reason.** When the body names `conflict`,
+  `binding_conflict` or `position_conflict`, this attempt was not admitted and it
+  is a refusal. When the body cannot be read, an admission record may already
+  exist for the identity, so the association is reconciled instead of being
+  overwritten with a failure.
 - **429 is always a definite refusal.** The status is reserved for
   `capacity_denied` and `resource_denied`, so it is final even without a body.
 - **Unknown** (recorded `unknown`, reconciled by one lookup): a transport
   failure, **any 5xx** (`503` `recording_unavailable`/`verification_unavailable`,
-  `504` `operation_timeout`, `storage_unavailable`, an `indeterminate` commit), a
-  2xx without an admission receipt, and any body that cannot be classified.
-  `unavailable` is not a refusal: on a 503 it says a dependency is missing, not
-  that this input was turned away, and a receipt may already exist.
+  `504` `operation_timeout`, `storage_unavailable`, an `indeterminate` commit),
+  408, 499, a 2xx without an admission receipt, and any body that cannot be
+  classified. `unavailable` is not a refusal: on a 503 it says a dependency is
+  missing, not that this input was turned away, and a receipt may already exist.
 
 A status code is never read as proof that the input was not admitted when it is
-5xx; conversely, the 4xx class is final even when its body uses a word such as
-`unavailable`.
+5xx, 408 or 499; conversely, the rest of the 4xx class is final even when its
+body uses a word such as `unavailable`.
+
+#### Residual window on an unreadable 409
+
+The reconciliation path is not a full comparison. A lookup returns the host's
+receipt but **not the request digest**, so when an unreadable 409 is reconciled
+and the lookup hits, the record can become `accepted` holding the receipt of an
+**earlier binding of the same identity**. That earlier receipt carries its own
+content and premise, so the caller can compare them with what it meant to send —
+but this client cannot make that comparison for the caller and does not claim to.
+The local digest guard normally prevents a second, different request under one
+operation id, so this is a residual window rather than the expected path. It is
+not "fully reconciled": the fact that the binding differs is visible only in the
+stored receipt.
 
 ### Result unknown
 

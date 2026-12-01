@@ -18,3 +18,6 @@
   development host's `400 invalid_request`) is a definite refusal with no lookup,
   409 needs its closed conflict reason, 429 is always final, and 5xx stays
   unknown and reconcilable.
+- 408 Request Timeout and 499 are excluded from that refusal class: both can
+  arrive after the request was received, so they become unknown and are
+  reconciled by one identity lookup instead of being called failed.
