@@ -586,3 +586,35 @@ func TestSessionLifecycleUnresolvedCleansTerminalEntries(t *testing.T) {
 		t.Fatalf("index = %+v, %v", idx, err)
 	}
 }
+
+// TestSessionLifecyclePendingReconcileFindsSession checks that a pending record
+// can be reconciled to a session created by another actor: pending still proves
+// this client sent nothing, and recovery performs only the lookup.
+func TestSessionLifecyclePendingReconcileFindsSession(t *testing.T) {
+	h := &sessionHost{
+		lookupStatus: http.StatusOK,
+		lookupBody:   `{"found":true,"session":{"session_id":"s-9","created_at":"t"}}`,
+	}
+	life, kv := newSessionLifecycle(t, h)
+	j := NewSessionJournal(kv)
+	if err := j.SaveCreation(CreationRecord{OperationID: "pending-1", State: StatePending}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if err := j.addUnresolvedCreation("pending-1"); err != nil {
+		t.Fatalf("seed index: %v", err)
+	}
+
+	rec, err := life.Reconcile(context.Background(), "pending-1")
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if rec.State != StateAccepted || rec.SessionID != "s-9" {
+		t.Fatalf("record = %+v", rec)
+	}
+	if creates, lookups := h.counts(); creates != 0 || lookups != 1 {
+		t.Fatalf("requests = create %d lookup %d", creates, lookups)
+	}
+	if got := kv.raw(sessionStateKey("s-9")); !strings.Contains(got, `"create_operation_id":"pending-1"`) {
+		t.Fatalf("session index = %q", got)
+	}
+}

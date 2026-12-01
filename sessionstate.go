@@ -138,7 +138,7 @@ func (j *SessionJournal) SaveCreation(rec CreationRecord) error {
 	key := creationKey(rec.OperationID)
 	if current, found, err := j.LoadCreation(rec.OperationID); err != nil {
 		return err
-	} else if found && !stateTransitionAllowed(current.State, rec.State) {
+	} else if found && !creationStateTransitionAllowed(current.State, rec.State) {
 		return fmt.Errorf("client session: refusing creation transition %q -> %q for %q", current.State, rec.State, key)
 	}
 	rec.LastError = oneLine(rec.LastError)
@@ -148,6 +148,18 @@ func (j *SessionJournal) SaveCreation(rec CreationRecord) error {
 		return fmt.Errorf("client session: encode creation %q: %w", rec.OperationID, err)
 	}
 	return j.kv.Put(key, raw)
+}
+
+// creationStateTransitionAllowed is the creation record's transition rule. It
+// matches the shared state machine except that a pending record may become
+// accepted when an original-identity lookup finds a session created by another
+// actor. Pending still proves this client sent nothing, and the transition does
+// not imply a send; it only records the lookup result.
+func creationStateTransitionAllowed(from, to State) bool {
+	if from == StatePending && to == StateAccepted {
+		return true
+	}
+	return stateTransitionAllowed(from, to)
 }
 
 // LoadSession reads one session state; a missing key is not an error.
