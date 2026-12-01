@@ -5,3 +5,19 @@
 - Local Go module bootstrap.
 - Added the SQLite-backed local client store with a host-exclusive lock,
   format/version validation and transactional writes.
+- Added the thin store-before-send layer: typed `assoc:v1:` records, a closed
+  pending/sent/accepted/failed/unknown state set, a loopback-only HTTP client for
+  the two routes it uses, and identity lookup instead of blind resend when the
+  result is unknown.
+- Split "definitely refused" from "outcome unknown" by the closed tables: 429
+  `capacity_denied`/`resource_denied` is a terminal denial, while 503/504,
+  `unavailable` and any unclassifiable answer make the association unknown and
+  keep it reconcilable. The association also records the non-secret target agent
+  and scope, and `last_error` is bounded to one line on every branch.
+- Classify by status class instead of a body word list: any 4xx (including the
+  development host's `400 invalid_request`) is a definite refusal with no lookup,
+  409 needs its closed conflict reason, 429 is always final, and 5xx stays
+  unknown and reconcilable.
+- 408 Request Timeout and 499 are excluded from that refusal class: both can
+  arrive after the request was received, so they become unknown and are
+  reconciled by one identity lookup instead of being called failed.

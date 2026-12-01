@@ -4,9 +4,10 @@ User-facing client and local-host scaffold.
 
 ## Status
 
-Local Go bootstrap plus the SQLite-backed client store. No service, runtime,
-authorization, endpoint or UI is implemented. The public/private release boundary
-must be confirmed before pushing further internal contracts.
+Local Go bootstrap, the SQLite-backed client store, and a thin store-before-send
+layer for session inputs. No service, authorization, UI, real model or
+production endpoint is implemented. The public/private release boundary must be
+confirmed before pushing further internal contracts.
 
 ## Requirements and checks
 
@@ -40,8 +41,8 @@ cached afterwards). `scripts/check.sh` runs gofmt, vet, test and build.
 
 ## Package layout
 
-- Root library package only: it provides the local client store. Executable/service
-  design belongs to implementation work.
+- Root library package only: it provides the local client store and the thin send
+  layer. Executable/service design belongs to implementation work.
 
 ## Local store
 
@@ -117,6 +118,156 @@ Boundaries of these guarantees:
   handle. If another program opens the database file directly, ignoring the lock, the
   store degrades to SQLite's own integrity and transaction checks rather than an
   absolute guarantee of exclusivity.
+
+## Thin send layer
+
+`Sender` sends one session input per operation identity to the local development
+host at `127.0.0.1`. It adds no UI, no generic SDK and no schema: every step is a
+typed record in the existing key-value store.
+
+### Association record
+
+One record per operation identity, stored under `assoc:v1:<operation_id>` as JSON
+with `operation_id`, `session_id`, `target_agent`, `target_scope`,
+`request_digest`, `state`, `created_at`, `updated_at`, `receipt` and
+`last_error`. The receipt is the host's admission receipt stored verbatim; the
+client does not restate it.
+
+The record keeps the non-secret minimum a reconciliation needs — the original
+operation identity, the session, the target agent and scope, and the digest —
+and stores no body text, credential or secret. `target_agent` and `target_scope`
+come from the caller and are persisted with `pending`, before any request is
+issued; they are digested but not sent, because the development host fixes its
+own subject and scope and its admission body accepts neither.
+
+`last_error` is always one line of at most 240 bytes plus an ellipsis, whichever
+branch wrote it: a host answer can make it neither large nor multi-line. The
+non-secret labels this layer stores (operation id, session id, target agent,
+target scope) are bounded at 200 bytes and may not contain control characters,
+so no unbounded value reaches the store key or the record.
+
+`state` is a closed set: `pending` -> `sent` -> (`accepted` | `failed` |
+`unknown`). `accepted` and `failed` are terminal, and `unknown` can still become
+`accepted` through an identity lookup. No other move is stored.
+
+### Store before send
+
+1. `pending` is written first. If that write fails, nothing is sent.
+2. `sent` is written before the request leaves the process. If that write fails,
+   nothing is sent either.
+3. Exactly one `POST /sessions/{id}/inputs` follows.
+4. The result is stored: `accepted` with the receipt, `failed` with the domain
+   refusal, or `unknown`.
+
+`sent` therefore means "a request may exist under this identity", not "a request
+was answered". A process that dies between step 2 and step 3 leaves the record
+`sent`; the next call for that identity only looks it up, never resends, and a
+lookup gap turns it into `unknown`, where it stays. That is the deliberate cost
+of never sending the same input twice: an association may stay unresolved even
+though nothing reached the host.
+
+**Only a persistence failure may be described as "zero sends".** `ErrNotSent` is
+the only sender error that proves the call sent nothing, and it is returned when
+the `pending` or `sent` record could not be made durable. `ErrOutcomeNotRecorded`
+means a request may have been sent and its result could not be stored, so it
+never means zero sends. A transport failure is likewise never zero sends: see
+below. A repeated request with the same operation id is answered from the stored
+record: `accepted` and `failed` are returned as they are, and a different request
+under the same id returns `ErrAssociationConflict` without sending.
+
+### Refusal or unknown
+
+Two different questions are answered separately: did the host **decide not to
+admit** this input, or do we merely **not know** the outcome? The answer is
+decided by the **status class**, never by a word in the body alone:
+
+- **Definite refusal** (recorded `failed`, no receipt can exist, no lookup is
+  owed): **any 4xx except 408 and 499**. The peer rejected the request itself and
+  processed nothing — 400 malformed, missing or invalid (the development host's
+  `invalid_request` with reasons such as `missing_identity` or `invalid_json`),
+  401/403 not permitted, 422 unsupported. A 4xx body only labels the refusal, so
+  an unreadable body is still a refusal, and a rejected request is never left
+  waiting in `unknown` for a receipt that cannot exist.
+- **408 Request Timeout and 499 are not refusals.** Both can arrive after the
+  peer received the request: the read timed out, or the client or an
+  intermediary closed the exchange before the answer was written. Neither proves
+  the input was not admitted, so they are recorded `unknown` and reconciled by
+  one identity lookup, exactly like a 5xx.
+- **409 conflict needs its closed reason.** When the body names `conflict`,
+  `binding_conflict` or `position_conflict`, this attempt was not admitted and it
+  is a refusal. When the body cannot be read, an admission record may already
+  exist for the identity, so the association is reconciled instead of being
+  overwritten with a failure.
+- **429 is always a definite refusal.** The status is reserved for
+  `capacity_denied` and `resource_denied`, so it is final even without a body.
+- **Unknown** (recorded `unknown`, reconciled by one lookup): a transport
+  failure, **any 5xx** (`503` `recording_unavailable`/`verification_unavailable`,
+  `504` `operation_timeout`, `storage_unavailable`, an `indeterminate` commit),
+  408, 499, a 2xx without an admission receipt, and any body that cannot be
+  classified. `unavailable` is not a refusal: on a 503 it says a dependency is
+  missing, not that this input was turned away, and a receipt may already exist.
+
+A status code is never read as proof that the input was not admitted when it is
+5xx, 408 or 499; conversely, the rest of the 4xx class is final even when its
+body uses a word such as `unavailable`.
+
+#### Residual window on an unreadable 409
+
+The reconciliation path is not a full comparison. A lookup returns the host's
+receipt but **not the request digest**, so when an unreadable 409 is reconciled
+and the lookup hits, the record can become `accepted` holding the receipt of an
+**earlier binding of the same identity**. That earlier receipt carries its own
+content and premise, so the caller can compare them with what it meant to send —
+but this client cannot make that comparison for the caller and does not claim to.
+The local digest guard normally prevents a second, different request under one
+operation id, so this is a residual window rather than the expected path. It is
+not "fully reconciled": the fact that the binding differs is visible only in the
+stored receipt.
+
+### Result unknown
+
+When the host's answer does not prove that the input was not admitted, the
+association becomes `unknown` and is reconciled with exactly one `GET /lookup`
+for the original identity. The input is never sent again under the same call. A
+lookup hit stores the receipt and turns the record `accepted`; a lookup gap,
+refusal or failure leaves it `unknown` and records the gap in `last_error`.
+
+`unknown` therefore means "this may have been applied and no receipt has been
+recovered". It is never reported as zero sends.
+
+A transport failure is recorded as `unknown` even when nothing left the machine
+(for example a refused connection), because the client cannot prove the request
+was not delivered. The conservative direction is fixed: it may under-report a
+delivery, it must never claim that nothing was sent when a request may have been
+accepted.
+
+### Boundaries
+
+- **Route scope of this layer:** the HTTP client implements exactly two routes of
+  the development host's five-route contract, `POST /sessions/{id}/inputs` and
+  `GET /lookup`, because sending a session input to an existing session and
+  reconciling one by identity are the only calls this layer makes.
+  `POST /sessions`, `GET /sessions` and `GET /sessions/{id}` are deliberately not
+  implemented here; session creation, listing and reading belong to the step that
+  first needs them (the UI step). Adding them is a new decision, not a gap in
+  this one.
+- Only plain HTTP on `127.0.0.1` is accepted; credentials, TLS, paths and
+  queries in the base URL are refused. The development host has no
+  authentication or isolation, so the client adds none.
+- No retry loop, no connection pool and no generic SDK are built. One call makes
+  at most one admission request. Requests are bounded by a timeout.
+- The contract version and operation kind the client sends mirror the upstream
+  module's own placeholders; they are not a frozen wire encoding. The stored
+  association does not keep either value, so if upstream renames or renumbers
+  them, `unknown` associations written by an older build can no longer be
+  reconciled by lookup and are not migrated.
+- A `Sender` is not safe for concurrent use on the same operation identity.
+- The client records `unknown` for a transport failure even when nothing left
+  the machine, because it cannot prove the request was not delivered. That
+  conservatism is deliberate.
+- Not verified against a running development host: every test in this layer uses
+  an in-process loopback substitute, so no evidence here covers a real host
+  process, its own persistence or its version of the wire shapes.
 
 ## License
 
