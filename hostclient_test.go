@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package client
+
+import (
+	"net/http"
+	"testing"
+)
+
+// TestNewHostClientValidation checks the loopback-only, plain-HTTP,
+// credential-free rule at construction time.
+func TestNewHostClientValidation(t *testing.T) {
+	accepted := []string{
+		"http://127.0.0.1:8080",
+		"http://127.0.0.1:1",
+		"http://127.0.0.1:9/",
+	}
+	for _, raw := range accepted {
+		t.Run("accept "+raw, func(t *testing.T) {
+			c, err := NewHostClient(raw)
+			if err != nil {
+				t.Fatalf("NewHostClient(%q) = %v, want a client", raw, err)
+			}
+			if c.base.Hostname() != hostLoopbackHost {
+				t.Fatalf("client host = %q", c.base.Hostname())
+			}
+			if c.http == nil || c.http.Timeout <= 0 {
+				t.Fatalf("client has no bounded timeout")
+			}
+		})
+	}
+
+	rejected := map[string]string{
+		"empty":            "",
+		"no scheme":        "127.0.0.1:8080",
+		"localhost name":   "http://localhost:8080",
+		"wildcard address": "http://0.0.0.0:8080",
+		"ipv6 loopback":    "http://[::1]:8080",
+		"tls":              "https://127.0.0.1:8080",
+		"credentials":      "http://user:secret@127.0.0.1:8080",
+		"path":             "http://127.0.0.1:8080/api",
+		"query":            "http://127.0.0.1:8080/?debug=1",
+		"fragment":         "http://127.0.0.1:8080/#frag",
+		"no port":          "http://127.0.0.1",
+		"malformed":        "://not-a-url",
+	}
+	for name, raw := range rejected {
+		t.Run("reject "+name, func(t *testing.T) {
+			if _, err := NewHostClient(raw); err == nil {
+				t.Fatalf("NewHostClient(%q) accepted an unsupported host URL", raw)
+			}
+		})
+	}
+}
+
+// TestClassifyAdmit covers the closed mapping from an admission answer to a
+// definite acceptance, a definite refusal, or an indeterminate outcome.
+func TestClassifyAdmit(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+		want   AdmitKind
+	}{
+		{
+			name:   "accepted",
+			status: http.StatusOK,
+			body:   `{"accepted":true,"receipt":` + testReceiptJSON + `}`,
+			want:   AdmitAccepted,
+		},
+		{
+			name:   "invalid",
+			status: http.StatusBadRequest,
+			body:   `{"error":"invalid_request","reason":"invalid"}`,
+			want:   AdmitRefused,
+		},
+		{
+			name:   "denied",
+			status: http.StatusForbidden,
+			body:   `{"error":"denied","reason":"denied"}`,
+			want:   AdmitRefused,
+		},
+		{
+			name:   "conflict",
+			status: http.StatusConflict,
+			body:   `{"error":"conflict","reason":"conflict"}`,
+			want:   AdmitRefused,
+		},
+		{
+			name:   "unavailable reference",
+			status: http.StatusServiceUnavailable,
+			body:   `{"error":"unavailable","reason":"unavailable"}`,
+			want:   AdmitRefused,
+		},
+		{
+			name:   "indeterminate commit",
+			status: http.StatusServiceUnavailable,
+			body:   `{"error":"indeterminate","outcome":"indeterminate","stage":"commit"}`,
+			want:   AdmitIndeterminate,
+		},
+		{
+			name:   "storage unavailable without a domain reason",
+			status: http.StatusServiceUnavailable,
+			body:   `{"error":"storage_unavailable","message":"persistence is unavailable"}`,
+			want:   AdmitIndeterminate,
+		},
+		{
+			name:   "accepted without a receipt",
+			status: http.StatusOK,
+			body:   `{"accepted":true}`,
+			want:   AdmitIndeterminate,
+		},
+		{
+			name:   "not accepted",
+			status: http.StatusOK,
+			body:   `{"accepted":false}`,
+			want:   AdmitIndeterminate,
+		},
+		{
+			name:   "unreadable body",
+			status: http.StatusBadGateway,
+			body:   `<html>gateway</html>`,
+			want:   AdmitIndeterminate,
+		},
+		{
+			name:   "unknown refusal vocabulary",
+			status: http.StatusBadRequest,
+			body:   `{"error":"invalid_request","reason":"not-a-domain-reason"}`,
+			want:   AdmitIndeterminate,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := classifyAdmit(tc.status, []byte(tc.body))
+			if got.Kind != tc.want {
+				t.Fatalf("classifyAdmit = %v, want %v", got.Kind, tc.want)
+			}
+			switch tc.want {
+			case AdmitAccepted:
+				if len(got.Receipt) == 0 {
+					t.Fatalf("accepted result carries no receipt")
+				}
+			case AdmitRefused:
+				if got.Refusal == "" {
+					t.Fatalf("refused result carries no refusal reason")
+				}
+			default:
+				if got.Detail == "" {
+					t.Fatalf("indeterminate result carries no detail")
+				}
+			}
+		})
+	}
+}
+
+// TestClassifyLookup covers the mapping from a lookup answer to a receipt, a
+// gap, a refusal or an indeterminate result.
+func TestClassifyLookup(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+		want   LookupKind
+	}{
+		{
+			name:   "found",
+			status: http.StatusOK,
+			body:   `{"kind":"session-input","found":true,"receipt":` + testReceiptJSON + `}`,
+			want:   LookupFound,
+		},
+		{
+			name:   "gap unknown record",
+			status: http.StatusNotFound,
+			body:   `{"kind":"session-input","found":false,"gap":{"reason":"unknown","scope":"record"}}`,
+			want:   LookupGap,
+		},
+		{
+			name:   "gap unavailable content",
+			status: http.StatusServiceUnavailable,
+			body:   `{"kind":"session-input","found":false,"gap":{"reason":"unavailable","scope":"content"}}`,
+			want:   LookupGap,
+		},
+		{
+			name:   "refused",
+			status: http.StatusForbidden,
+			body:   `{"error":"denied","reason":"denied"}`,
+			want:   LookupRefused,
+		},
+		{
+			name:   "found without a receipt",
+			status: http.StatusOK,
+			body:   `{"found":true}`,
+			want:   LookupIndeterminate,
+		},
+		{
+			name:   "unreadable body",
+			status: http.StatusOK,
+			body:   `not json`,
+			want:   LookupIndeterminate,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := classifyLookup(tc.status, []byte(tc.body))
+			if got.Kind != tc.want {
+				t.Fatalf("classifyLookup = %v, want %v", got.Kind, tc.want)
+			}
+			if tc.want == LookupGap && got.Gap == "" {
+				t.Fatalf("gap result carries no gap description")
+			}
+			if tc.want == LookupFound && len(got.Receipt) == 0 {
+				t.Fatalf("found result carries no receipt")
+			}
+		})
+	}
+}
+
+// TestLookupRequestShape checks the lookup query replays the original identity
+// and carries nothing else: no scope, no credentials, no route beyond /lookup.
+func TestLookupRequestShape(t *testing.T) {
+	host := newTestHost(t)
+	client := host.client(t)
+
+	if _, err := client.Lookup(t.Context(), "op-9"); err != nil {
+		t.Fatalf("Lookup: %v", err)
+	}
+	req := host.lastRequest(t, "lookup")
+	if req.path != "/lookup" {
+		t.Fatalf("lookup path = %q, want /lookup", req.path)
+	}
+	want := map[string]string{
+		"version": hostContractVersion,
+		"kind":    hostKindSessionInput,
+		"id":      "op-9",
+	}
+	if len(req.query) != len(want) {
+		t.Fatalf("lookup query has %d parameters, want %d: %v", len(req.query), len(want), req.query)
+	}
+	for key, value := range want {
+		if got := req.query.Get(key); got != value {
+			t.Fatalf("lookup query %q = %q, want %q", key, got, value)
+		}
+	}
+	if auth := req.header.Get("Authorization"); auth != "" {
+		t.Fatalf("lookup carried credentials %q, want none", auth)
+	}
+}
+
+// TestAdmitRefusesPathEscape checks that a session id cannot retarget the
+// request to another route.
+func TestAdmitRefusesPathEscape(t *testing.T) {
+	host := newTestHost(t)
+	client := host.client(t)
+
+	if _, err := client.Admit(t.Context(), AdmitRequest{
+		OperationID:  "op-1",
+		SessionID:    "../../lookup",
+		PremiseBasis: "basis-7",
+		ContentText:  "hello",
+	}); err == nil {
+		t.Fatalf("Admit accepted a session id that is not one path segment")
+	}
+	if admits, lookups := host.counts(); admits != 0 || lookups != 0 {
+		t.Fatalf("path escape reached the host: %d admissions and %d lookups", admits, lookups)
+	}
+}
+
+// TestSnippetIsBounded checks that an unclassified body cannot grow a stored
+// last_error without bound and cannot inject newlines.
+func TestSnippetIsBounded(t *testing.T) {
+	long := make([]byte, 4096)
+	for i := range long {
+		long[i] = 'x'
+	}
+	got := snippet(long)
+	if len(got) > 203 {
+		t.Fatalf("snippet kept %d bytes, want it bounded", len(got))
+	}
+	if snippet([]byte("a\nb")) != "a b" {
+		t.Fatalf("snippet did not flatten newlines: %q", snippet([]byte("a\nb")))
+	}
+}
