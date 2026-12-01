@@ -366,3 +366,223 @@ func TestSessionJournalDoesNotDowngradeInputState(t *testing.T) {
 		t.Fatalf("unknown was downgraded to %q", st.Inputs[1].State)
 	}
 }
+
+// failIndexKV fails only writes to the unresolved creation index, so a test can
+// prove that an index persistence failure issues no request.
+type failIndexKV struct {
+	*memKV
+}
+
+func (k *failIndexKV) Put(key string, value []byte) error {
+	if key == creationIndexKey {
+		return errors.New("index write failed")
+	}
+	return k.memKV.Put(key, value)
+}
+
+// TestSessionLifecycleIndexWriteFailureSendsNothing checks the store-before-send
+// order for the index: a failed index Put returns before any HTTP request.
+func TestSessionLifecycleIndexWriteFailureSendsNothing(t *testing.T) {
+	base := newMemKV()
+	kv := &failIndexKV{memKV: base}
+	h := &sessionHost{createStatus: http.StatusCreated, createBody: `{"session_id":"s-1","created_at":"t"}`}
+	h.kv = base
+	srv := h.start(t)
+	host, err := NewHostClient(srv.URL)
+	if err != nil {
+		t.Fatalf("NewHostClient: %v", err)
+	}
+	life := NewSessionLifecycle(kv, host)
+
+	rec, err := life.Create(context.Background(), "op-1")
+	if !errors.Is(err, ErrCreationNotSent) {
+		t.Fatalf("Create error = %v, want ErrCreationNotSent; record = %+v", err, rec)
+	}
+	if creates, lookups := h.counts(); creates != 0 || lookups != 0 {
+		t.Fatalf("requests = create %d lookup %d, want zero", creates, lookups)
+	}
+	if got := base.raw(creationKey("op-1")); !strings.Contains(got, `"state":"pending"`) {
+		t.Fatalf("creation record = %q, want a durable pending record", got)
+	}
+	if _, err := base.Get(creationIndexKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("creation index exists after a failed write: %v", err)
+	}
+}
+
+// TestSessionLifecycleIndexFullRefusesBeforeSend checks the bound: a full index
+// refuses a new creation before its record or any request exists.
+func TestSessionLifecycleIndexFullRefusesBeforeSend(t *testing.T) {
+	h := &sessionHost{createStatus: http.StatusCreated, createBody: `{"session_id":"s-1","created_at":"t"}`}
+	life, kv := newSessionLifecycle(t, h)
+	j := NewSessionJournal(kv)
+	for i := 0; i < maxUnresolvedCreations; i++ {
+		op := fmt.Sprintf("full-%02d", i)
+		if err := j.SaveCreation(CreationRecord{OperationID: op, State: StatePending}); err != nil {
+			t.Fatalf("seed record %d: %v", i, err)
+		}
+		if err := j.addUnresolvedCreation(op); err != nil {
+			t.Fatalf("seed index %d: %v", i, err)
+		}
+	}
+
+	if _, err := life.Create(context.Background(), "overflow-1"); !errors.Is(err, ErrCreationIndexFull) {
+		t.Fatalf("Create error = %v, want ErrCreationIndexFull", err)
+	}
+	if creates, lookups := h.counts(); creates != 0 || lookups != 0 {
+		t.Fatalf("requests = create %d lookup %d, want zero", creates, lookups)
+	}
+	if _, found, _ := j.LoadCreation("overflow-1"); found {
+		t.Fatalf("a full index left a pending record for the refused operation")
+	}
+}
+
+// TestSessionLifecycleConcurrentCreatesKeepBothIndexEntries checks that the
+// lifecycle's lock protects the index read-modify-write.
+func TestSessionLifecycleConcurrentCreatesKeepBothIndexEntries(t *testing.T) {
+	kv := newMemKV()
+	var (
+		mu      sync.Mutex
+		creates int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/sessions":
+			mu.Lock()
+			creates++
+			mu.Unlock()
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"indeterminate"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/lookup":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"found":false,"gap":{"reason":"unknown","scope":"record"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	host, err := NewHostClient(srv.URL)
+	if err != nil {
+		t.Fatalf("NewHostClient: %v", err)
+	}
+	life := NewSessionLifecycle(kv, host)
+
+	var wg sync.WaitGroup
+	for _, op := range []string{"op-a", "op-b"} {
+		wg.Add(1)
+		go func(op string) {
+			defer wg.Done()
+			if _, err := life.Create(context.Background(), op); err != nil {
+				t.Errorf("Create(%q): %v", op, err)
+			}
+		}(op)
+	}
+	wg.Wait()
+
+	unresolved, err := life.Unresolved()
+	if err != nil {
+		t.Fatalf("Unresolved: %v", err)
+	}
+	if len(unresolved) != 2 {
+		t.Fatalf("unresolved = %+v, want both operations", unresolved)
+	}
+	seen := map[string]bool{}
+	for _, rec := range unresolved {
+		seen[rec.OperationID] = true
+	}
+	if !seen["op-a"] || !seen["op-b"] {
+		t.Fatalf("index lost an operation: %+v", unresolved)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if creates != 2 {
+		t.Fatalf("creates = %d, want 2", creates)
+	}
+}
+
+// TestSessionLifecycleReconcileOnlyLooksUp checks that recovery issues only the
+// original-identity lookup and never a second creation request.
+func TestSessionLifecycleReconcileOnlyLooksUp(t *testing.T) {
+	h := &sessionHost{
+		createStatus: http.StatusServiceUnavailable,
+		createBody:   `{"error":"indeterminate"}`,
+		lookupStatus: http.StatusNotFound,
+		lookupBody:   `{"found":false,"gap":{"reason":"unknown","scope":"record"}}`,
+	}
+	life, kv := newSessionLifecycle(t, h)
+	if rec, err := life.Create(context.Background(), "op-1"); err != nil || rec.State != StateUnknown {
+		t.Fatalf("Create = %+v, %v", rec, err)
+	}
+
+	h.mu.Lock()
+	h.lookupStatus = http.StatusOK
+	h.lookupBody = `{"found":true,"session":{"session_id":"s-9","created_at":"t"}}`
+	h.mu.Unlock()
+
+	rec, err := life.Reconcile(context.Background(), "op-1")
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if rec.State != StateAccepted || rec.SessionID != "s-9" {
+		t.Fatalf("reconciled record = %+v", rec)
+	}
+	if creates, lookups := h.counts(); creates != 1 || lookups != 2 {
+		t.Fatalf("requests = create %d lookup %d; reconcile must not create", creates, lookups)
+	}
+	if got := kv.raw(sessionStateKey("s-9")); !strings.Contains(got, `"create_operation_id":"op-1"`) {
+		t.Fatalf("session index = %q", got)
+	}
+	unresolved, err := life.Unresolved()
+	if err != nil || len(unresolved) != 0 {
+		t.Fatalf("unresolved = %+v, %v", unresolved, err)
+	}
+}
+
+// TestSessionLifecyclePendingReconcileStaysPending checks that a lookup gap does
+// not turn "never sent" into "may have been sent".
+func TestSessionLifecyclePendingReconcileStaysPending(t *testing.T) {
+	h := &sessionHost{
+		lookupStatus: http.StatusNotFound,
+		lookupBody:   `{"found":false,"gap":{"reason":"unknown","scope":"record"}}`,
+	}
+	life, kv := newSessionLifecycle(t, h)
+	j := NewSessionJournal(kv)
+	if err := j.SaveCreation(CreationRecord{OperationID: "pending-1", State: StatePending}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if err := j.addUnresolvedCreation("pending-1"); err != nil {
+		t.Fatalf("seed index: %v", err)
+	}
+
+	rec, err := life.Reconcile(context.Background(), "pending-1")
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if rec.State != StatePending {
+		t.Fatalf("state = %q, want pending", rec.State)
+	}
+	if creates, lookups := h.counts(); creates != 0 || lookups != 1 {
+		t.Fatalf("requests = create %d lookup %d", creates, lookups)
+	}
+}
+
+// TestSessionLifecycleUnresolvedCleansTerminalEntries checks the explicit
+// cleanup rule: a terminal record frees its index slot on read.
+func TestSessionLifecycleUnresolvedCleansTerminalEntries(t *testing.T) {
+	h := &sessionHost{}
+	life, kv := newSessionLifecycle(t, h)
+	j := NewSessionJournal(kv)
+	if err := j.SaveCreation(CreationRecord{OperationID: "done-1", State: StateAccepted, SessionID: "s-1"}); err != nil {
+		t.Fatalf("seed record: %v", err)
+	}
+	if err := j.addUnresolvedCreation("done-1"); err != nil {
+		t.Fatalf("seed index: %v", err)
+	}
+	unresolved, err := life.Unresolved()
+	if err != nil || len(unresolved) != 0 {
+		t.Fatalf("unresolved = %+v, %v", unresolved, err)
+	}
+	idx, err := j.loadCreationIndex()
+	if err != nil || len(idx.OperationIDs) != 0 {
+		t.Fatalf("index = %+v, %v", idx, err)
+	}
+}

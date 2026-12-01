@@ -5,7 +5,8 @@ User-facing client and local-host scaffold.
 ## Status
 
 The SQLite-backed client store, a thin store-before-send layer for session
-inputs, and a **development-only, unauthenticated, unisolated** local web host
+inputs, a bounded local index for unresolved session creations, and a
+**development-only, unauthenticated, unisolated** local web host
 (`cmd/vera-client-host`) that serves one page and a same-origin JSON API on
 loopback. No production service, authorization, real model or production
 endpoint is implemented. The public/private release boundary must be confirmed
@@ -154,21 +155,24 @@ go run ./cmd/vera-client-host --agent http://127.0.0.1:<agent-port> --addr 127.0
 | `GET /api/sessions` | One bounded Agent page, merged with local state for those session ids only. |
 | `GET /api/sessions/{id}` | Read one Agent session, with the recovered local state. |
 | `POST /api/sessions/{id}/inputs` | Store and send one input through the existing `Sender`. |
+| `POST /api/creations/{id}/reconcile` | Recover one unresolved creation by the original identity; lookup only, never a new creation. |
 | `GET /api/lookup?kind=session-input\|session-create&id=...` | Read-only original-identity lookup. |
 
 The local API is a transport mapping, not a frozen contract:
 
 - `200` accepted/found, `202` **not** success (`state:"unknown"`: reconcile the
   same identity, never create a new one), `400` invalid request, `404` gap,
-  `409` definite refusal, `502` Agent unreachable or indeterminate, `500` local
-  persistence failure (`state:"not-sent"` means no request was issued).
+  `409` definite refusal, `507` the bounded unresolved index is full and the new
+  creation was refused before sending, `502` Agent unreachable or indeterminate,
+  `500` local persistence failure (`state:"not-sent"` means no request was
+  issued).
 - The body `state` is authoritative. `"not-sent"` is the only failure that
   proves no request was issued.
 
 ### Durable local state for the page
 
-The host adds no schema and never enumerates the store. It writes two
-deterministic keys in the existing key-value table:
+The host adds no schema and never scans `assoc:v1:*` or `state:v1:*`. It writes
+three deterministic keys in the existing key-value table:
 
 - `create:v1:<operation_id>` — the durable creation attempt. It is written
   `pending`, then `sent`, before the creation request; an unclear answer is
@@ -179,10 +183,43 @@ deterministic keys in the existing key-value table:
   operation ids with their last state. A reload recovers the known operation
   identities from here instead of inventing new ones. Every listed session is
   read through this key; a full scan of `assoc:v1:*` or `state:v1:*` does not
-  exist because the store has no enumeration surface.
+  exist.
+- `index:v1:create:unresolved` — one bounded list (at most 50 operation ids) of
+  creations that are not terminal yet. It exists only to discover an operation
+  whose browser-side id was lost; each id still resolves to its own
+  `create:v1:<operation_id>` record, which stays authoritative. A full index
+  refuses a new creation **before** any request (`507`, zero HTTP); it never
+  evicts an unresolved entry silently. Terminal records free their slot when
+  stored or read. The page lists the index under "Unresolved creations" and
+  "Look up original operation" calls only `GET /lookup?kind=session-create`; it
+  never resends a creation.
 - Input associations stay under `assoc:v1:<operation_id>`; the session index
-  only points at them. Dropping an old reference from the bounded index does not
-  delete its association.
+  only points at them. Dropping an old reference from the bounded input list does
+  not delete its association.
+
+### Write order and crash windows
+
+The creation record and the index are two separate keys, so a create is not one
+atomic transaction. The order is:
+
+1. `create:v1:<op>` = `pending`;
+2. `index:v1:create:unresolved` contains `<op>`;
+3. `create:v1:<op>` = `sent`;
+4. exactly one `POST /sessions`.
+
+A failure or crash before step 2 leaves a durable `pending` record but no index
+entry; nothing was sent, so there is no session to duplicate, but the operation
+is discoverable only if its id is still known. A failure or crash after step 2
+and before step 3 leaves a `pending` record and an index entry; nothing was
+sent, and the index can show "never sent". A failure at step 3 still sends
+nothing. A crash after step 3 but before or during step 4 is reconciled by the
+original-identity lookup; a gap becomes `unknown` and stays in the index. A
+terminal record removes its index entry best-effort; a failed removal is cleaned
+the next time the index is read. Any index write failure fails the call before
+the request (`ErrCreationNotSent` for a pending/new record; `500` with the
+honest existing state for a `sent`/`unknown` record), and the lifecycle's mutex
+serializes the index read-modify-write so two concurrent creations cannot lose
+one entry.
 
 The host serializes local state changes with one mutex because the key-value
 store has no compare-and-swap; it is a one-page development host, not a
@@ -196,6 +233,10 @@ multi-client service.
   security gate.
 - The receipt shown for an input is the Agent's acknowledgement, **not** a model
   answer. The page and this README do not claim an end-to-end model chain.
+- Clearing browser storage no longer loses a known unresolved creation: the
+  bounded server-side index still names it. Clearing it does lose the page's
+  selected session and any *unsent* input pointer; selecting the session again
+  recovers its known inputs from `state:v1:<session_id>`.
 - The page is not a task, execution or delivery projection, and the local index
   is not a platform-wide session catalog.
 

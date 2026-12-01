@@ -76,7 +76,8 @@
   button:disabled { opacity: 0.55; cursor: progress; }
   ul { margin: 0; padding-inline-start: 1.1rem; }
   li { margin-block-end: 0.35rem; word-break: break-word; }
-  #sessions { list-style: none; padding: 0; }
+  #sessions, #unresolved { list-style: none; padding: 0; }
+  #unresolved li { margin-block-end: 0.75rem; }
   #sessions button {
     width: 100%;
     text-align: start;
@@ -110,6 +111,13 @@
     <button id="refresh" class="secondary" type="button">Refresh list</button>
     <p id="list-state" class="state" role="status" aria-live="polite"></p>
     <ul id="sessions" aria-label="Sessions and locally known input operations"></ul>
+  </section>
+
+  <section class="panel" aria-labelledby="unresolved-heading">
+    <h2 id="unresolved-heading">Unresolved creations</h2>
+    <p class="hint">Recovered from the bounded local index. "Look up" only asks the Agent by the original creation identity; it never sends a new creation.</p>
+    <p id="unresolved-state" class="state" role="status" aria-live="polite">No unresolved creations.</p>
+    <ul id="unresolved" aria-label="Unresolved creation operations"></ul>
   </section>
 
   <section class="panel" aria-labelledby="send-heading">
@@ -175,6 +183,50 @@ async function loadSession(id) {
     renderInputs(body ? body.local : null);
   }
 }
+function renderUnresolved(records, error) {
+  const list = byId("unresolved");
+  list.replaceChildren();
+  if (error) {
+    byId("unresolved-state").textContent = "Local creation index could not be read: " + error;
+    return;
+  }
+  if (!records || records.length === 0) {
+    byId("unresolved-state").textContent = "No unresolved creations.";
+    return;
+  }
+  byId("unresolved-state").textContent = records.length + " unresolved creation(s) recovered from the local index.";
+  for (const rec of records) {
+    const item = document.createElement("li");
+    const text = document.createElement("span");
+    text.textContent = rec.operation_id + " · " + rec.state + (rec.last_error ? " · " + rec.last_error : "");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "secondary";
+    button.textContent = "Look up original operation";
+    button.addEventListener("click", () => reconcileCreation(rec.operation_id));
+    item.append(text, document.createElement("br"), button);
+    list.append(item);
+  }
+}
+async function reconcileCreation(operationID) {
+  byId("unresolved-state").textContent = "Looking up operation " + operationID + " by its original identity…";
+  try {
+    const { body } = await api("/api/creations/" + encodeURIComponent(operationID) + "/reconcile", { method: "POST" });
+    if (body.state === "accepted") {
+      byId("unresolved-state").textContent = "Operation " + operationID + " resolved to session " + body.session_id + ". Nothing was resent.";
+      await loadList();
+      await selectSession(body.session_id);
+    } else if (body.state === "failed") {
+      byId("unresolved-state").textContent = "Operation " + operationID + " is a definite refusal; it was removed from the unresolved index.";
+      await loadList();
+    } else {
+      byId("unresolved-state").textContent = "Operation " + operationID + ": " + (body.state || "unknown") + (body.last_error ? " — " + body.last_error : "") + ". It stays in the index; nothing was resent.";
+      await loadList();
+    }
+  } catch (error) {
+    byId("unresolved-state").textContent = "Lookup failed: " + error.message + ". Nothing was resent.";
+  }
+}
 async function loadList() {
   const { body } = await api("/api/sessions?limit=50");
   const list = byId("sessions");
@@ -183,6 +235,7 @@ async function loadList() {
     byId("list-state").textContent = "Session list failed: " + (body.error || body.detail || "unknown error");
     return;
   }
+  renderUnresolved(body.unresolved_creations, body.unresolved_creations_error);
   byId("list-state").textContent = body.sessions.length === 0 ? "No sessions yet." : body.sessions.length + " session(s)" + (body.has_more ? " · more available" : "");
   for (const session of body.sessions) {
     const item = document.createElement("li");

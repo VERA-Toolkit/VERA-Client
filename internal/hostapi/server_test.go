@@ -5,6 +5,7 @@ package hostapi
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -449,5 +450,110 @@ func TestValidSessionSegment(t *testing.T) {
 		if !validSessionSegment(id) {
 			t.Fatalf("validSessionSegment(%q) = false", id)
 		}
+	}
+}
+
+func (f *fakeAgent) setLookup(fn func(kind, id string) (int, string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lookup = fn
+}
+
+// TestUnresolvedCreationRecoveredFromIndex checks the browser-storage-loss
+// path: after the page forgets the operation id, the bounded local index still
+// names it, and recovery only looks up the original identity.
+func TestUnresolvedCreationRecoveredFromIndex(t *testing.T) {
+	kv := newTestKV()
+	agent := &fakeAgent{
+		create: func(op string) (int, string) {
+			return http.StatusServiceUnavailable, `{"error":"indeterminate"}`
+		},
+		list: func(limit, cursor string) (int, string) {
+			return http.StatusOK, `{"sessions":[{"session_id":"s-1","created_at":"t"}],"has_more":false}`
+		},
+		lookup: func(kind, id string) (int, string) {
+			return http.StatusNotFound, `{"found":false,"gap":{"reason":"unknown","scope":"record"}}`
+		},
+	}
+	agentSrv := agent.start(t)
+	srv := newHost(t, kv, agentSrv.URL)
+
+	status, body := call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": "lost-create-1"})
+	if status != http.StatusAccepted || body["state"] != "unknown" {
+		t.Fatalf("create = %d %+v", status, body)
+	}
+	if creates, _, _ := agent.counts(); creates != 1 {
+		t.Fatalf("creates = %d, want 1", creates)
+	}
+
+	// A fresh handler over the same store stands for a restarted host and a
+	// browser with no localStorage: the page no longer knows the operation id.
+	restarted := newHost(t, kv, agentSrv.URL)
+	status, body = call(t, restarted, http.MethodGet, "/api/sessions?limit=50", nil)
+	unresolved, _ := body["unresolved_creations"].([]any)
+	if status != http.StatusOK || len(unresolved) != 1 {
+		t.Fatalf("list = %d %+v", status, body)
+	}
+	entry, _ := unresolved[0].(map[string]any)
+	if entry["operation_id"] != "lost-create-1" || entry["state"] != "unknown" {
+		t.Fatalf("unresolved entry = %+v", entry)
+	}
+
+	// The Agent now knows the original creation identity.
+	agent.setLookup(func(kind, id string) (int, string) {
+		return http.StatusOK, `{"found":true,"session":{"session_id":"s-1","created_at":"t"}}`
+	})
+	status, body = call(t, restarted, http.MethodPost, "/api/creations/lost-create-1/reconcile", nil)
+	if status != http.StatusOK || body["state"] != "accepted" || body["session_id"] != "s-1" {
+		t.Fatalf("reconcile = %d %+v", status, body)
+	}
+	creates, _, lookups := agent.counts()
+	if creates != 1 {
+		t.Fatalf("creates = %d, reconcile must not send a second creation", creates)
+	}
+	if lookups != 2 {
+		t.Fatalf("lookups = %d, want the original lookup plus the recovery lookup", lookups)
+	}
+
+	status, body = call(t, restarted, http.MethodGet, "/api/sessions?limit=50", nil)
+	sessions, _ := body["sessions"].([]any)
+	if status != http.StatusOK || len(sessions) != 1 {
+		t.Fatalf("list after recovery = %d %+v", status, body)
+	}
+	local, _ := sessions[0].(map[string]any)["local"].(map[string]any)
+	if local == nil || local["create_operation_id"] != "lost-create-1" {
+		t.Fatalf("local state after recovery = %+v", sessions[0])
+	}
+	if unresolved, _ := body["unresolved_creations"].([]any); len(unresolved) != 0 {
+		t.Fatalf("unresolved after recovery = %+v", unresolved)
+	}
+}
+
+// TestUnresolvedIndexFullRefusesCreation checks the bound at the local API:
+// a full index refuses the next creation before the Agent sees it.
+func TestUnresolvedIndexFullRefusesCreation(t *testing.T) {
+	agent := &fakeAgent{
+		create: func(op string) (int, string) {
+			return http.StatusServiceUnavailable, `{"error":"indeterminate"}`
+		},
+		lookup: func(kind, id string) (int, string) {
+			return http.StatusNotFound, `{"found":false,"gap":{"reason":"unknown","scope":"record"}}`
+		},
+	}
+	agentSrv := agent.start(t)
+	srv := newHost(t, newTestKV(), agentSrv.URL)
+
+	for i := 0; i < 50; i++ {
+		status, body := call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": fmt.Sprintf("full-%02d", i)})
+		if status != http.StatusAccepted || body["state"] != "unknown" {
+			t.Fatalf("create %d = %d %+v", i, status, body)
+		}
+	}
+	status, body := call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": "overflow-1"})
+	if status != http.StatusInsufficientStorage || body["state"] != "not-sent" {
+		t.Fatalf("overflow = %d %+v", status, body)
+	}
+	if creates, _, _ := agent.counts(); creates != 50 {
+		t.Fatalf("creates = %d, want 50; the refused operation must not reach the Agent", creates)
 	}
 }

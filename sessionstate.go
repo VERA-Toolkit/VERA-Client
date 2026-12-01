@@ -7,31 +7,49 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 )
 
-// The local session journal adds two deterministic keys to the existing
-// key-value store. It does not change the store schema and it never enumerates
-// the store: a session id or a creation operation id is the whole lookup.
+// The local session journal adds three deterministic keys to the existing
+// key-value store. It does not change the store schema. Two are direct lookups;
+// the third is one bounded index used only to discover unresolved creations
+// after the browser-side operation id is lost.
 //
-//	create:v1:<operation_id>  one durable creation attempt
-//	state:v1:<session_id>     the creation identity and the input operations
-//	                          this client knows for that session
+//	create:v1:<operation_id>          one durable creation attempt
+//	state:v1:<session_id>             the creation identity and input operations
+//	index:v1:create:unresolved         bounded list of unresolved creation ids
 const (
 	creationKeyPrefix     = "create:v1:"
 	sessionStateKeyPrefix = "state:v1:"
+	creationIndexKey      = "index:v1:create:unresolved"
 
 	// maxTrackedInputs bounds the per-session input index, so a session state
 	// record cannot grow without limit. Dropping an old reference never deletes
 	// its association (assoc:v1:<operation_id>): the operation stays
 	// reconcilable by identity, it is only no longer listed on the page.
 	maxTrackedInputs = 20
+
+	// maxUnresolvedCreations bounds the creation index. The index never evicts
+	// an unresolved operation silently: a full index refuses a new creation
+	// before any request is sent, and terminal records free their entry when
+	// they are stored or read.
+	maxUnresolvedCreations = 50
 )
 
 // ErrCreationNotSent means this call issued no creation request: the creation
-// record could not be read or made durable before sending. It is the only
-// creation error that proves zero requests for the call.
+// record or the unresolved index could not be made durable before sending. It is
+// the only creation error that proves zero requests for the call.
 var ErrCreationNotSent = errors.New("client session: creation record not durable, no request was issued")
+
+// ErrCreationIndexFull means the bounded unresolved index is full. A new
+// creation is refused before any request is sent; no unresolved entry is
+// evicted to make room.
+var ErrCreationIndexFull = errors.New("client session: unresolved creation index is full")
+
+// ErrNoCreationRecord means a recovery was asked for an operation id that has
+// no durable creation record.
+var ErrNoCreationRecord = errors.New("client session: no creation record for operation")
 
 // CreationRecord is the durable record of one independent session creation. It
 // is written before the creation request is issued, so a crash or an unclear
@@ -209,6 +227,139 @@ func (j *SessionJournal) RecordCreation(sessionID, operationID, createdAt string
 	return j.SaveSession(st)
 }
 
+// creationIndex is the on-disk shape of the bounded unresolved index. It holds
+// only operation ids: each id still resolves to its own create:v1 record, which
+// stays authoritative for state, session id and last error.
+type creationIndex struct {
+	OperationIDs []string `json:"operation_ids"`
+}
+
+// cleanOperationIDs validates and de-duplicates index entries.
+func cleanOperationIDs(ids []string) ([]string, error) {
+	seen := make(map[string]bool, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, operationID := range ids {
+		if err := validateLabel("operation id", operationID); err != nil {
+			return nil, err
+		}
+		if seen[operationID] {
+			continue
+		}
+		seen[operationID] = true
+		out = append(out, operationID)
+	}
+	return out, nil
+}
+
+// loadCreationIndex reads and validates the bounded index. A missing key is an
+// empty index; a corrupt or over-bound index is an error, so a caller never
+// sends a creation request it could not recover.
+func (j *SessionJournal) loadCreationIndex() (creationIndex, error) {
+	raw, err := j.kv.Get(creationIndexKey)
+	if errors.Is(err, ErrNotFound) {
+		return creationIndex{OperationIDs: []string{}}, nil
+	}
+	if err != nil {
+		return creationIndex{}, err
+	}
+	var idx creationIndex
+	if err := json.Unmarshal(raw, &idx); err != nil {
+		return creationIndex{}, fmt.Errorf("%w: %s is not a valid creation index: %v", ErrCorrupt, creationIndexKey, err)
+	}
+	ids, err := cleanOperationIDs(idx.OperationIDs)
+	if err != nil {
+		return creationIndex{}, fmt.Errorf("%w: %s: %v", ErrCorrupt, creationIndexKey, err)
+	}
+	if len(ids) > maxUnresolvedCreations {
+		return creationIndex{}, fmt.Errorf("%w: %s holds %d operations, above the %d limit", ErrCorrupt, creationIndexKey, len(ids), maxUnresolvedCreations)
+	}
+	return creationIndex{OperationIDs: ids}, nil
+}
+
+// saveCreationIndex writes the bounded index after checking its shape. It is
+// one Put, not a transaction with the creation record.
+func (j *SessionJournal) saveCreationIndex(idx creationIndex) error {
+	ids, err := cleanOperationIDs(idx.OperationIDs)
+	if err != nil {
+		return err
+	}
+	if len(ids) > maxUnresolvedCreations {
+		return fmt.Errorf("client session: %d unresolved creations, above the %d limit", len(ids), maxUnresolvedCreations)
+	}
+	raw, err := json.Marshal(creationIndex{OperationIDs: ids})
+	if err != nil {
+		return fmt.Errorf("client session: encode creation index: %w", err)
+	}
+	return j.kv.Put(creationIndexKey, raw)
+}
+
+// ensureCreationIndexCapacity refuses a new operation before its creation
+// record is written when the index is already full. An operation already in the
+// index is always allowed.
+func (j *SessionJournal) ensureCreationIndexCapacity(operationID string) error {
+	if err := validateLabel("operation id", operationID); err != nil {
+		return err
+	}
+	idx, err := j.loadCreationIndex()
+	if err != nil {
+		return err
+	}
+	for _, existing := range idx.OperationIDs {
+		if existing == operationID {
+			return nil
+		}
+	}
+	if len(idx.OperationIDs) >= maxUnresolvedCreations {
+		return ErrCreationIndexFull
+	}
+	return nil
+}
+
+// addUnresolvedCreation adds one operation id to the index. A full index is a
+// refusal, never a silent eviction.
+func (j *SessionJournal) addUnresolvedCreation(operationID string) error {
+	if err := validateLabel("operation id", operationID); err != nil {
+		return err
+	}
+	idx, err := j.loadCreationIndex()
+	if err != nil {
+		return err
+	}
+	for _, existing := range idx.OperationIDs {
+		if existing == operationID {
+			return nil
+		}
+	}
+	if len(idx.OperationIDs) >= maxUnresolvedCreations {
+		return ErrCreationIndexFull
+	}
+	idx.OperationIDs = append(idx.OperationIDs, operationID)
+	return j.saveCreationIndex(idx)
+}
+
+// removeUnresolvedCreation removes one operation id. A missing entry is not an
+// error; a failed write leaves the entry for the next read to clean again.
+func (j *SessionJournal) removeUnresolvedCreation(operationID string) error {
+	if err := validateLabel("operation id", operationID); err != nil {
+		return err
+	}
+	idx, err := j.loadCreationIndex()
+	if err != nil {
+		return err
+	}
+	out := make([]string, 0, len(idx.OperationIDs))
+	for _, existing := range idx.OperationIDs {
+		if existing != operationID {
+			out = append(out, existing)
+		}
+	}
+	if len(out) == len(idx.OperationIDs) {
+		return nil
+	}
+	idx.OperationIDs = out
+	return j.saveCreationIndex(idx)
+}
+
 // inputIndexTransitionAllowed is the index's own rule. It is looser than the
 // association state machine because the index records only two points: the
 // pre-send pending write and the association's final state (the association's
@@ -288,6 +439,12 @@ func (j *SessionJournal) NoteInput(sessionID, operationID string, state State, l
 type SessionLifecycle struct {
 	journal *SessionJournal
 	host    *HostClient
+
+	// mu serializes the creation read-modify-write, including the index's two
+	// Get/Put steps. The store's KV surface has no compare-and-swap and the
+	// create record and index entry are separate keys, so two concurrent
+	// creations could otherwise lose one index entry.
+	mu sync.Mutex
 }
 
 // NewSessionLifecycle returns a lifecycle over journal and host.
@@ -299,12 +456,83 @@ func NewSessionLifecycle(kv KVStore, host *HostClient) *SessionLifecycle {
 // without opening a second view of the store.
 func (l *SessionLifecycle) Journal() *SessionJournal { return l.journal }
 
+// Unresolved returns the creation operations the index still holds, loaded from
+// their own create:v1 records. A terminal record named by a stale index is
+// removed here; an index entry with no record is an error, never silently
+// dropped.
+func (l *SessionLifecycle) Unresolved() ([]CreationRecord, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.unresolvedLocked()
+}
+
+func (l *SessionLifecycle) unresolvedLocked() ([]CreationRecord, error) {
+	idx, err := l.journal.loadCreationIndex()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]CreationRecord, 0, len(idx.OperationIDs))
+	terminal := make([]string, 0, len(idx.OperationIDs))
+	for _, operationID := range idx.OperationIDs {
+		rec, found, err := l.journal.LoadCreation(operationID)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, fmt.Errorf("%w: creation index names missing operation %q", ErrCorrupt, operationID)
+		}
+		if rec.State == StateAccepted || rec.State == StateFailed {
+			terminal = append(terminal, operationID)
+			continue
+		}
+		out = append(out, rec)
+	}
+	// Explicit cleanup rule: a terminal record frees its slot when read. A
+	// failed write leaves the entry and the next read tries again.
+	for _, operationID := range terminal {
+		_ = l.journal.removeUnresolvedCreation(operationID)
+	}
+	return out, nil
+}
+
+// Reconcile recovers one unresolved creation by its original identity. It only
+// performs GET /lookup?kind=session-create: it never posts a creation request,
+// so it cannot create a second session. A pending record stays pending when the
+// lookup has no answer, because a durable pending proves nothing was sent.
+func (l *SessionLifecycle) Reconcile(ctx context.Context, operationID string) (CreationRecord, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	rec, found, err := l.journal.LoadCreation(operationID)
+	if err != nil {
+		return CreationRecord{}, err
+	}
+	if !found {
+		return CreationRecord{OperationID: operationID}, ErrNoCreationRecord
+	}
+	if rec.State == StateAccepted {
+		if err := l.journal.RecordCreation(rec.SessionID, rec.OperationID, rec.CreatedAt); err != nil {
+			return rec, fmt.Errorf("%w: session index: %w", ErrOutcomeNotRecorded, err)
+		}
+	}
+	if rec.State == StateAccepted || rec.State == StateFailed {
+		_ = l.journal.removeUnresolvedCreation(operationID)
+		return rec, nil
+	}
+	if err := l.journal.addUnresolvedCreation(operationID); err != nil {
+		return rec, err
+	}
+	return l.reconcile(ctx, rec)
+}
+
 // Create drives one creation identity. It issues at most one create request;
 // an accepted or failed record is never retried, and an ambiguous record is
 // reconciled by the host's creation-identity lookup. A non-nil error always
 // means a local persistence problem or an unreadable record; rec.State still
 // describes the last durable state.
 func (l *SessionLifecycle) Create(ctx context.Context, operationID string) (CreationRecord, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
 	rec, found, err := l.journal.LoadCreation(operationID)
 	if err != nil {
 		return CreationRecord{}, fmt.Errorf("%w: %w", ErrCreationNotSent, err)
@@ -312,18 +540,45 @@ func (l *SessionLifecycle) Create(ctx context.Context, operationID string) (Crea
 	if found {
 		switch rec.State {
 		case StateAccepted, StateFailed:
+			// Retry the session index write in case a previous call recorded the
+			// creation but could not write state:v1:<session_id>.
+			if rec.State == StateAccepted {
+				if err := l.journal.RecordCreation(rec.SessionID, rec.OperationID, rec.CreatedAt); err != nil {
+					return rec, fmt.Errorf("%w: session index: %w", ErrOutcomeNotRecorded, err)
+				}
+			}
+			_ = l.journal.removeUnresolvedCreation(operationID)
 			return rec, nil
 		case StateSent, StateUnknown:
+			// Repair a missing index entry before any lookup; a failed write is
+			// a local persistence failure, so this call issues no request.
+			if err := l.journal.addUnresolvedCreation(operationID); err != nil {
+				return rec, fmt.Errorf("%w: %w", ErrOutcomeNotRecorded, err)
+			}
 			return l.reconcile(ctx, rec)
 		case StatePending:
 			// A durable pending without a sent marker proves that no creation
-			// request was issued under this identity.
+			// request was issued under this identity. The index must be durable
+			// before this call may send.
+			if err := l.journal.addUnresolvedCreation(operationID); err != nil {
+				return rec, fmt.Errorf("%w: %w", ErrCreationNotSent, err)
+			}
 		}
 	} else {
+		// Check capacity before writing the pending record, so a full index
+		// leaves no unreachable pending record behind.
+		if err := l.journal.ensureCreationIndexCapacity(operationID); err != nil {
+			return CreationRecord{}, fmt.Errorf("%w: %w", ErrCreationNotSent, err)
+		}
 		now := timestamp(time.Now())
 		rec = CreationRecord{OperationID: operationID, State: StatePending, UpdatedAt: now}
 		if err := l.journal.SaveCreation(rec); err != nil {
 			return CreationRecord{}, fmt.Errorf("%w: %w", ErrCreationNotSent, err)
+		}
+		// Both the creation record and the index entry are durable before the
+		// sent marker and the request. A failed index write sends nothing.
+		if err := l.journal.addUnresolvedCreation(operationID); err != nil {
+			return rec, fmt.Errorf("%w: %w", ErrCreationNotSent, err)
 		}
 	}
 
@@ -368,6 +623,7 @@ func (l *SessionLifecycle) markUnknown(ctx context.Context, rec CreationRecord, 
 // reconcile asks the host which session the original creation identity owns. A
 // found session is recorded; everything else stays unknown.
 func (l *SessionLifecycle) reconcile(ctx context.Context, rec CreationRecord) (CreationRecord, error) {
+	wasPending := rec.State == StatePending
 	result, err := l.host.LookupSessionCreation(ctx, rec.OperationID)
 	switch {
 	case err != nil:
@@ -388,6 +644,11 @@ func (l *SessionLifecycle) reconcile(ctx context.Context, rec CreationRecord) (C
 		rec.State = StateUnknown
 		rec.LastError = "lookup indeterminate: " + result.Detail
 	}
+	if wasPending && rec.State == StateUnknown {
+		// A durable pending proves no request was issued under this identity, so
+		// a gap must not turn "never sent" into "may have been sent".
+		rec.State = StatePending
+	}
 	return l.record(rec)
 }
 
@@ -395,6 +656,11 @@ func (l *SessionLifecycle) reconcile(ctx context.Context, rec CreationRecord) (C
 func (l *SessionLifecycle) record(rec CreationRecord) (CreationRecord, error) {
 	if err := l.journal.SaveCreation(rec); err != nil {
 		return rec, fmt.Errorf("%w: %w", ErrOutcomeNotRecorded, err)
+	}
+	if rec.State == StateAccepted || rec.State == StateFailed {
+		// A terminal record frees its index slot. A failed removal is harmless:
+		// the next Unresolved read removes the stale entry again.
+		_ = l.journal.removeUnresolvedCreation(rec.OperationID)
 	}
 	if rec.State != StateAccepted {
 		return rec, nil

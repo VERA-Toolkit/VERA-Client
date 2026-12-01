@@ -11,6 +11,9 @@
 // leaves the process and treats an unclear answer as unknown, never as zero
 // sends. Session creation uses the same store-before-send order under
 // create:v1:<operation_id> and reconciles an unclear answer by the original
-// identity; session state is indexed under state:v1:<session_id> so a page
-// reload recovers known operations instead of inventing new ones.
+// identity; session state is indexed under state:v1:<session_id>, and one
+// bounded index:v1:create:unresolved key lets the page discover an unresolved
+// creation after the browser-side operation id is lost. The index never evicts
+// an unresolved operation to make room; a full index refuses a new creation
+// before any request.
 package client

@@ -75,6 +75,7 @@ func NewHandler(cfg Config) (http.Handler, error) {
 	mux.HandleFunc("POST /api/sessions", h.createSession)
 	mux.HandleFunc("GET /api/sessions/{id}", h.getSession)
 	mux.HandleFunc("POST /api/sessions/{id}/inputs", h.sendInput)
+	mux.HandleFunc("POST /api/creations/{id}/reconcile", h.reconcileCreation)
 	mux.HandleFunc("GET /api/lookup", h.lookup)
 	return h.wrap(mux), nil
 }
@@ -163,6 +164,11 @@ type listResponse struct {
 	Sessions   []sessionView `json:"sessions"`
 	NextCursor string        `json:"next_cursor,omitempty"`
 	HasMore    bool          `json:"has_more"`
+	// Unresolved is read from the bounded local index, never guessed from the
+	// Agent list. It is always a list so an empty index is distinguishable from
+	// a failed read.
+	Unresolved      []client.CreationRecord `json:"unresolved_creations"`
+	UnresolvedError string                  `json:"unresolved_creations_error,omitempty"`
 }
 
 type sessionResponse struct {
@@ -218,8 +224,15 @@ func (h *handler) createSession(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		resp.Error = err.Error()
 		if rec.State != client.StateAccepted {
-			// No request was issued, or the outcome could not be recorded.
-			if resp.State == "" {
+			// No request was issued, or the outcome could not be recorded. An
+			// index failure on a pending/empty record proves zero sends; a
+			// sent/unknown record keeps its honest state.
+			if errors.Is(err, client.ErrCreationIndexFull) {
+				resp.State = "not-sent"
+				writeJSON(w, http.StatusInsufficientStorage, resp)
+				return
+			}
+			if rec.State == "" || rec.State == client.StatePending {
 				resp.State = "not-sent"
 			}
 			writeJSON(w, http.StatusInternalServerError, resp)
@@ -270,6 +283,14 @@ func (h *handler) listSessions(w http.ResponseWriter, r *http.Request) {
 	for _, s := range result.Page.Sessions {
 		out.Sessions = append(out.Sessions, sessionView{SessionID: s.SessionID, CreatedAt: s.CreatedAt, Local: h.localView(s.SessionID)})
 	}
+	unresolved, unresolvedErr := h.sessions.Unresolved()
+	if unresolvedErr != nil {
+		out.UnresolvedError = unresolvedErr.Error()
+	}
+	if unresolved == nil {
+		unresolved = []client.CreationRecord{}
+	}
+	out.Unresolved = unresolved
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -369,6 +390,42 @@ func (h *handler) sendInput(w http.ResponseWriter, r *http.Request) {
 	case assoc.State == client.StateAccepted:
 		writeJSON(w, http.StatusOK, resp)
 	case assoc.State == client.StateFailed:
+		writeJSON(w, http.StatusConflict, resp)
+	default:
+		writeJSON(w, http.StatusAccepted, resp)
+	}
+}
+
+// reconcileCreation recovers one unresolved creation by its original identity.
+// It never posts a creation request: the lifecycle method only performs the
+// creation-identity lookup, so this route cannot create a second session.
+func (h *handler) reconcileCreation(w http.ResponseWriter, r *http.Request) {
+	operationID := strings.TrimSpace(r.PathValue("id"))
+	if operationID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "operation id is required")
+		return
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	rec, err := h.sessions.Reconcile(r.Context(), operationID)
+	resp := creationResponse{OperationID: operationID, State: string(rec.State), SessionID: rec.SessionID, CreatedAt: rec.CreatedAt, LastError: rec.LastError}
+	if err != nil {
+		resp.Error = err.Error()
+		if errors.Is(err, client.ErrNoCreationRecord) {
+			writeJSON(w, http.StatusNotFound, resp)
+			return
+		}
+		if rec.State == "" || rec.State == client.StatePending {
+			resp.State = "not-sent"
+		}
+		writeJSON(w, http.StatusInternalServerError, resp)
+		return
+	}
+	switch rec.State {
+	case client.StateAccepted:
+		writeJSON(w, http.StatusOK, resp)
+	case client.StateFailed:
 		writeJSON(w, http.StatusConflict, resp)
 	default:
 		writeJSON(w, http.StatusAccepted, resp)
