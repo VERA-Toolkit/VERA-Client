@@ -178,26 +178,33 @@ under the same id returns `ErrAssociationConflict` without sending.
 ### Refusal or unknown
 
 Two different questions are answered separately: did the host **decide not to
-admit** this input, or do we merely **not know** the outcome?
+admit** this input, or do we merely **not know** the outcome? The answer is
+decided by the **status class**, never by a word in the body alone:
 
 - **Definite refusal** (recorded `failed`, no receipt can exist, no lookup is
-  owed): a 4xx answer that names a closed refusal in its body — `invalid`,
-  `unsupported`, `denied`, `conflict`, and the managed-call wire codes
-  `invalid_envelope`, `unauthenticated`, `forbidden`, `binding_conflict`,
-  `position_conflict`, `generation_closed`, `unsupported_contract`,
-  `unsupported_protocol` — and **any 429**, whose closed codes are
-  `capacity_denied` and `resource_denied`. A 429 is a terminal denial even when
-  its body cannot be read, so it must not leave the association in `unknown`
-  forever.
+  owed): **any 4xx** answer. The peer rejected the request itself and processed
+  nothing — 400 malformed, missing or invalid (the development host's
+  `invalid_request` with reasons such as `missing_identity` or `invalid_json`),
+  401/403 not permitted, 422 unsupported. A 4xx body only labels the refusal, so
+  an unreadable 4xx body is still a refusal, and a rejected request is never left
+  waiting in `unknown` for a receipt that cannot exist.
+- **409 conflict is the one 4xx that needs its closed reason.** When the body
+  names `conflict`, `binding_conflict` or `position_conflict`, this attempt was
+  not admitted and it is a refusal. Otherwise an admission record may already
+  exist for the identity and must be reconciled instead of being overwritten with
+  a failure.
+- **429 is always a definite refusal.** The status is reserved for
+  `capacity_denied` and `resource_denied`, so it is final even without a body.
 - **Unknown** (recorded `unknown`, reconciled by one lookup): a transport
-  failure, any 5xx (`503` `recording_unavailable`/`verification_unavailable`,
+  failure, **any 5xx** (`503` `recording_unavailable`/`verification_unavailable`,
   `504` `operation_timeout`, `storage_unavailable`, an `indeterminate` commit), a
   2xx without an admission receipt, and any body that cannot be classified.
-  `unavailable` is deliberately **not** a refusal: it says a dependency is
-  missing, not that this input was turned away, and a receipt may already exist.
+  `unavailable` is not a refusal: on a 503 it says a dependency is missing, not
+  that this input was turned away, and a receipt may already exist.
 
-A status code is never read as proof that the input was not admitted, except the
-429 denial the closed table reserves for that meaning.
+A status code is never read as proof that the input was not admitted when it is
+5xx; conversely, the 4xx class is final even when its body uses a word such as
+`unavailable`.
 
 ### Result unknown
 

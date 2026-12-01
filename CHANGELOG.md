@@ -14,3 +14,7 @@
   `unavailable` and any unclassifiable answer make the association unknown and
   keep it reconcilable. The association also records the non-secret target agent
   and scope, and `last_error` is bounded to one line on every branch.
+- Classify by status class instead of a body word list: any 4xx (including the
+  development host's `400 invalid_request`) is a definite refusal with no lookup,
+  409 needs its closed conflict reason, 429 is always final, and 5xx stays
+  unknown and reconcilable.

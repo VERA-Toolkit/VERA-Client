@@ -239,78 +239,61 @@ func (c *HostClient) do(ctx context.Context, method string, u *url.URL, body []b
 	return resp.StatusCode, raw, nil
 }
 
-// definiteRefusals is the closed set of names that prove the host decided not
-// to admit the input, so no receipt can exist for this identity and a lookup is
-// not owed.
-//
-// The names come from two closed tables, and a body may name one in either its
-// `error` or its `reason` field:
-//
-//   - the development host's refusal reasons (sessioninput.RefusalReason):
-//     invalid, unsupported, denied, conflict;
-//   - the managed-call wire's closed error table, kept with the same meaning:
-//     invalid_envelope, unauthenticated, forbidden, binding_conflict,
-//     position_conflict, generation_closed, unsupported_contract,
-//     unsupported_protocol, capacity, capacity_denied, resource,
-//     resource_denied.
-//
-// Deliberately absent: unavailable, recording_unavailable,
-// verification_unavailable, operation_timeout, storage_unavailable and
-// indeterminate. Those say the dependency or the outcome is unclear, so the
-// input may have been admitted and must be reconciled by identity instead of
-// being called failed. Treating one of them as a refusal would discard a
-// receipt that may exist.
-var definiteRefusals = map[string]bool{
-	"invalid":              true,
-	"unsupported":          true,
-	"denied":               true,
-	"conflict":             true,
-	"invalid_envelope":     true,
-	"unauthenticated":      true,
-	"forbidden":            true,
-	"binding_conflict":     true,
-	"position_conflict":    true,
-	"generation_closed":    true,
-	"unsupported_contract": true,
-	"unsupported_protocol": true,
-	"capacity":             true,
-	"capacity_denied":      true,
-	"resource":             true,
-	"resource_denied":      true,
+// conflictReasons is the closed set that makes a 409 a refusal of this
+// attempt. A 409 is not blanket-refused: it can also mean that an admission
+// record already exists for this identity, and that record is what a
+// reconciliation should return rather than something to overwrite with a
+// failure.
+var conflictReasons = map[string]bool{
+	"conflict":          true, // development host refusal reason
+	"binding_conflict":  true, // managed-call wire code
+	"position_conflict": true, // managed-call wire code
 }
 
-// definiteRefusal reports whether a body names one of those refusals.
-func definiteRefusal(failure errorBody) bool {
-	return definiteRefusals[failure.Reason] || definiteRefusals[failure.Error]
-}
-
-// refusalName decides whether an answer is a definite refusal, and under which
-// rule:
+// refusalFor answers whether an answer is a definite refusal, and how to label
+// it. The decision is made by the status class, never by the wording of a body
+// alone:
 //
-//   - 429 is reserved for capacity_denied and resource_denied, so the status
-//     alone is a definite refusal even when the body is unreadable. A denial
-//     that is terminal must not leave the association in unknown forever.
-//   - any 5xx is never proof of non-admission: 503/504 mean the recording,
-//     verification or operation is unavailable or timed out, and a status code
-//     is not evidence that the input was not admitted.
-//   - a 4xx that names a closed refusal in its body is a definite refusal.
+//   - a 4xx answer is a definite refusal. The peer rejected the request itself
+//     and processed nothing: 400 malformed, missing or invalid (for example
+//     `invalid_request` + `missing_identity`), 401/403 not permitted, 422
+//     unsupported. A body word cannot make a 4xx any less final, and an
+//     unreadable 4xx body is still a refusal, so a rejected request is recorded
+//     as failed instead of waiting for a receipt that cannot exist.
+//   - a 409 conflict is the one 4xx that needs its closed reason: when the body
+//     names one, this attempt was not admitted and it is a refusal; otherwise an
+//     admission record may already exist for the identity and must be
+//     reconciled.
+//   - a 429 is always a definite refusal: the status is reserved for
+//     capacity_denied and resource_denied, so it is final even without a body.
+//   - a 5xx answer is never proof of non-admission: 503 recording or
+//     verification unavailable, 504 operation timeout and an indeterminate
+//     commit all leave the input possibly admitted, so it stays unknown and is
+//     reconciled by identity.
 //   - a 2xx is handled by the caller, and anything else is indeterminate.
-func refusalName(status int, failure errorBody) string {
-	if status == http.StatusTooManyRequests {
-		return oneLine(refusalLabel(status, failure))
+//
+// A word such as "unavailable" therefore never decides on its own: the same
+// word can describe a missing dependency in a 5xx answer, which must stay
+// reconcilable.
+func refusalFor(status int, failure errorBody) (string, bool) {
+	if status < http.StatusBadRequest || status >= http.StatusInternalServerError {
+		return "", false
 	}
-	if status >= http.StatusInternalServerError || status < http.StatusBadRequest {
-		return ""
+	switch status {
+	case http.StatusConflict:
+		if !conflictReasons[failure.Reason] && !conflictReasons[failure.Error] {
+			return "", false
+		}
+	case http.StatusTooManyRequests:
+		// Reserved for capacity/resource denial: refuse even without a body.
 	}
-	if !definiteRefusal(failure) {
-		return ""
-	}
-	return oneLine(refusalLabel(status, failure))
+	return oneLine(refusalLabel(status, failure)), true
 }
 
 // refusalLabel renders "<code>/<reason>" from the fields the body actually sets,
-// always as one bounded line. A 429 without a usable body is labelled by the
-// status it is reserved for.
+// always as one bounded line. It only labels a refusal; the status class decides
+// that it is one. A 429 without a usable body is labelled by the closed meaning
+// its status carries.
 func refusalLabel(status int, failure errorBody) string {
 	code, reason := oneLine(failure.Error), oneLine(failure.Reason)
 	if code == "" && status == http.StatusTooManyRequests {
@@ -328,9 +311,10 @@ func refusalLabel(status int, failure errorBody) string {
 	}
 }
 
-// classifyAdmit maps one answer to a definite acceptance, a definite domain
-// refusal, or an indeterminate outcome. Anything this client cannot prove is
-// indeterminate, never a silent success or a silent failure.
+// classifyAdmit maps one answer to a definite acceptance, a definite refusal or
+// an indeterminate outcome, by the status rule documented on refusalFor.
+// Anything this client cannot prove is indeterminate, never a silent success and
+// never a silent failure.
 func classifyAdmit(status int, raw []byte) AdmitResult {
 	if status >= 200 && status < 300 {
 		var ok admitInputResponse
@@ -343,9 +327,9 @@ func classifyAdmit(status int, raw []byte) AdmitResult {
 		}
 	}
 	var failure errorBody
-	_ = json.Unmarshal(raw, &failure) // best effort: an unreadable body is not a refusal, except on 429
-	if name := refusalName(status, failure); name != "" {
-		return AdmitResult{Kind: AdmitRefused, Refusal: name}
+	_ = json.Unmarshal(raw, &failure) // best effort: the body labels a refusal, the status decides it
+	if label, refused := refusalFor(status, failure); refused {
+		return AdmitResult{Kind: AdmitRefused, Refusal: label}
 	}
 	return AdmitResult{
 		Kind:   AdmitIndeterminate,
@@ -369,8 +353,8 @@ func classifyLookup(status int, raw []byte) LookupResult {
 		}
 	}
 	failure := errorBody{Error: resp.Error, Reason: resp.Reason}
-	if name := refusalName(status, failure); name != "" {
-		return LookupResult{Kind: LookupRefused, Refusal: name}
+	if label, refused := refusalFor(status, failure); refused {
+		return LookupResult{Kind: LookupRefused, Refusal: label}
 	}
 	return LookupResult{
 		Kind:   LookupIndeterminate,

@@ -97,12 +97,12 @@ func TestClassifyAdmit(t *testing.T) {
 			want:   AdmitIndeterminate,
 		},
 		{
-			// The name itself is not in the closed refusal set either: even in a
-			// 4xx body, "unavailable" only says the dependency is missing.
+			// A 4xx is final whatever its body says: the status class decides,
+			// not the word. The same word on a 503 stays unknown (case below).
 			name:   "4xx with the unavailable name",
 			status: http.StatusBadRequest,
 			body:   `{"error":"unavailable","reason":"unavailable"}`,
-			want:   AdmitIndeterminate,
+			want:   AdmitRefused,
 		},
 		{
 			name:   "503 recording unavailable",
@@ -135,6 +135,39 @@ func TestClassifyAdmit(t *testing.T) {
 			name:   "429 without a readable body",
 			status: http.StatusTooManyRequests,
 			body:   ``,
+			want:   AdmitRefused,
+		},
+		{
+			// The development host's 400 shape: the error code and the reason are
+			// both outside any refusal vocabulary, and the status alone makes it
+			// final. It must not sit in unknown forever.
+			name:   "400 invalid_request missing_identity",
+			status: http.StatusBadRequest,
+			body:   `{"error":"invalid_request","reason":"missing_identity"}`,
+			want:   AdmitRefused,
+		},
+		{
+			name:   "400 invalid_json",
+			status: http.StatusBadRequest,
+			body:   `{"error":"invalid_request","reason":"invalid_json","message":"unexpected end of JSON input"}`,
+			want:   AdmitRefused,
+		},
+		{
+			name:   "400 without a readable body",
+			status: http.StatusBadRequest,
+			body:   ``,
+			want:   AdmitRefused,
+		},
+		{
+			name:   "409 without a conflict reason is not blanket-refused",
+			status: http.StatusConflict,
+			body:   `{"error":"something_else"}`,
+			want:   AdmitIndeterminate,
+		},
+		{
+			name:   "409 binding conflict",
+			status: http.StatusConflict,
+			body:   `{"error":"binding_conflict","reason":"binding_conflict"}`,
 			want:   AdmitRefused,
 		},
 		{
@@ -182,10 +215,12 @@ func TestClassifyAdmit(t *testing.T) {
 			want:   AdmitIndeterminate,
 		},
 		{
-			name:   "unknown refusal vocabulary",
+			// No word list gates a 4xx any more: an unrecognized reason is still
+			// a refusal, it only labels the recorded failure differently.
+			name:   "400 with an unrecognized reason",
 			status: http.StatusBadRequest,
-			body:   `{"error":"invalid_request","reason":"not-a-domain-reason"}`,
-			want:   AdmitIndeterminate,
+			body:   `{"error":"invalid_request","reason":"not-a-known-reason"}`,
+			want:   AdmitRefused,
 		},
 	}
 	for _, tc := range cases {
@@ -244,6 +279,18 @@ func TestClassifyLookup(t *testing.T) {
 			status: http.StatusForbidden,
 			body:   `{"error":"denied","reason":"denied"}`,
 			want:   LookupRefused,
+		},
+		{
+			name:   "400 invalid_request",
+			status: http.StatusBadRequest,
+			body:   `{"error":"invalid_request","reason":"missing_identity"}`,
+			want:   LookupRefused,
+		},
+		{
+			name:   "409 without a conflict reason",
+			status: http.StatusConflict,
+			body:   `{"error":"something_else"}`,
+			want:   LookupIndeterminate,
 		},
 		{
 			name:   "429 capacity denied",

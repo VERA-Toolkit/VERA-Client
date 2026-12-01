@@ -559,6 +559,54 @@ func TestSenderUnavailableStaysUnknown(t *testing.T) {
 	}
 }
 
+// TestSenderBadRequestIsFailed is the review fix for 400: the development
+// host's `invalid_request` / `missing_identity` answer is a definite refusal, so
+// the association must be failed with no lookup, never unknown forever.
+func TestSenderBadRequestIsFailed(t *testing.T) {
+	host := newTestHost(t)
+	sender, store := newTestSender(t, host)
+	host.answer(
+		http.StatusBadRequest,
+		`{"error":"invalid_request","reason":"missing_identity","message":"contract_version and operation_id are required"}`,
+		http.StatusOK,
+		`{"found":true,"receipt":`+testReceiptJSON+`}`,
+	)
+
+	rec, err := sender.Send(context.Background(), testSendRequest())
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if rec.State != StateFailed {
+		t.Fatalf("state = %q, want %q (last error: %s)", rec.State, StateFailed, rec.LastError)
+	}
+	if want := "refused: invalid_request/missing_identity"; rec.LastError != want {
+		t.Fatalf("last error = %q, want %q", rec.LastError, want)
+	}
+	if len(rec.Receipt) != 0 {
+		t.Fatalf("failed association kept a receipt: %s", rec.Receipt)
+	}
+	// Zero lookups: no receipt can exist for a rejected request, so there is
+	// nothing to reconcile and the association must not sit in unknown.
+	if admits, lookups := host.counts(); admits != 1 || lookups != 0 {
+		t.Fatalf("host received %d admissions and %d lookups, want one admission and no lookup", admits, lookups)
+	}
+	stored := storedAssociation(t, store, "op-1")
+	if stored["state"] != string(StateFailed) {
+		t.Fatalf("stored state = %v, want %q", stored["state"], StateFailed)
+	}
+	if stored["last_error"] != "refused: invalid_request/missing_identity" {
+		t.Fatalf("stored last_error = %v", stored["last_error"])
+	}
+
+	// A refused identity is never retried.
+	if _, err := sender.Send(context.Background(), testSendRequest()); err != nil {
+		t.Fatalf("second Send: %v", err)
+	}
+	if admits, lookups := host.counts(); admits != 1 || lookups != 0 {
+		t.Fatalf("rejected identity was retried: %d admissions and %d lookups", admits, lookups)
+	}
+}
+
 // TestSenderCapacityDeniedIsFailed covers 429 capacity/resource denial: it is a
 // definite refusal, so the association is failed, no lookup is owed, and the
 // identity is not sent again.
