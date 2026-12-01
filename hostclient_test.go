@@ -4,7 +4,9 @@ package client
 
 import (
 	"net/http"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // TestNewHostClientValidation checks the loopback-only, plain-HTTP,
@@ -87,10 +89,67 @@ func TestClassifyAdmit(t *testing.T) {
 			want:   AdmitRefused,
 		},
 		{
-			name:   "unavailable reference",
+			// C7: 503 says the dependency is unavailable, not that the input
+			// was refused. A receipt may exist, so this must stay unknown.
+			name:   "503 unavailable is not a definite refusal",
 			status: http.StatusServiceUnavailable,
 			body:   `{"error":"unavailable","reason":"unavailable"}`,
+			want:   AdmitIndeterminate,
+		},
+		{
+			// The name itself is not in the closed refusal set either: even in a
+			// 4xx body, "unavailable" only says the dependency is missing.
+			name:   "4xx with the unavailable name",
+			status: http.StatusBadRequest,
+			body:   `{"error":"unavailable","reason":"unavailable"}`,
+			want:   AdmitIndeterminate,
+		},
+		{
+			name:   "503 recording unavailable",
+			status: http.StatusServiceUnavailable,
+			body:   `{"error":"recording_unavailable"}`,
+			want:   AdmitIndeterminate,
+		},
+		{
+			name:   "504 operation timeout",
+			status: http.StatusGatewayTimeout,
+			body:   `{"error":"operation_timeout"}`,
+			want:   AdmitIndeterminate,
+		},
+		{
+			name:   "429 capacity denied",
+			status: http.StatusTooManyRequests,
+			body:   `{"error":"capacity_denied","reason":"capacity"}`,
 			want:   AdmitRefused,
+		},
+		{
+			name:   "429 resource denied",
+			status: http.StatusTooManyRequests,
+			body:   `{"error":"resource_denied","reason":"resource"}`,
+			want:   AdmitRefused,
+		},
+		{
+			// 429 is reserved for capacity/resource denial, so the status is a
+			// definite refusal even when the body cannot be read: a terminal
+			// denial must not leave the association in unknown forever.
+			name:   "429 without a readable body",
+			status: http.StatusTooManyRequests,
+			body:   ``,
+			want:   AdmitRefused,
+		},
+		{
+			name:   "wire invalid envelope",
+			status: http.StatusBadRequest,
+			body:   `{"error":"invalid_envelope"}`,
+			want:   AdmitRefused,
+		},
+		{
+			// A 5xx body that happens to name a refusal is still not proof that
+			// the input was not admitted.
+			name:   "5xx with a refusal name",
+			status: http.StatusServiceUnavailable,
+			body:   `{"error":"denied","reason":"denied"}`,
+			want:   AdmitIndeterminate,
 		},
 		{
 			name:   "indeterminate commit",
@@ -187,6 +246,18 @@ func TestClassifyLookup(t *testing.T) {
 			want:   LookupRefused,
 		},
 		{
+			name:   "429 capacity denied",
+			status: http.StatusTooManyRequests,
+			body:   `{"error":"capacity_denied","reason":"capacity"}`,
+			want:   LookupRefused,
+		},
+		{
+			name:   "503 is not a refusal",
+			status: http.StatusServiceUnavailable,
+			body:   `{"error":"verification_unavailable"}`,
+			want:   LookupIndeterminate,
+		},
+		{
 			name:   "found without a receipt",
 			status: http.StatusOK,
 			body:   `{"found":true}`,
@@ -265,18 +336,28 @@ func TestAdmitRefusesPathEscape(t *testing.T) {
 	}
 }
 
-// TestSnippetIsBounded checks that an unclassified body cannot grow a stored
-// last_error without bound and cannot inject newlines.
-func TestSnippetIsBounded(t *testing.T) {
-	long := make([]byte, 4096)
-	for i := range long {
-		long[i] = 'x'
+// TestOneLineIsBounded checks that a host answer cannot grow a stored
+// last_error without bound, cannot inject line breaks, and is never cut in the
+// middle of a UTF-8 sequence.
+func TestOneLineIsBounded(t *testing.T) {
+	got := oneLine(strings.Repeat("x", 4096))
+	if len(got) > maxLastErrorLength+3 {
+		t.Fatalf("oneLine kept %d bytes, want at most %d plus an ellipsis", len(got), maxLastErrorLength)
 	}
-	got := snippet(long)
-	if len(got) > 203 {
-		t.Fatalf("snippet kept %d bytes, want it bounded", len(got))
+	if !strings.HasSuffix(got, "...") {
+		t.Fatalf("oneLine did not mark the truncation: %q", got)
 	}
-	if snippet([]byte("a\nb")) != "a b" {
-		t.Fatalf("snippet did not flatten newlines: %q", snippet([]byte("a\nb")))
+	if got := oneLine("a\nb\rc\td"); got != "a b c d" {
+		t.Fatalf("oneLine did not flatten control whitespace: %q", got)
+	}
+	if got := oneLine("  padded  "); got != "padded" {
+		t.Fatalf("oneLine did not trim: %q", got)
+	}
+	multibyte := oneLine(strings.Repeat("\u00e9", maxLastErrorLength))
+	if !utf8.ValidString(multibyte) {
+		t.Fatalf("oneLine produced invalid UTF-8: %q", multibyte)
+	}
+	if len(multibyte) > maxLastErrorLength+3 {
+		t.Fatalf("oneLine kept %d bytes of multi-byte text", len(multibyte))
 	}
 }

@@ -66,6 +66,8 @@ func TestDecodeAssociationRejects(t *testing.T) {
 	good := Association{
 		OperationID:   "op-1",
 		SessionID:     "s-1",
+		TargetAgent:   "agent:dev",
+		TargetScope:   "dev:local",
 		RequestDigest: "digest",
 		State:         StatePending,
 		CreatedAt:     "2026-01-01T00:00:00Z",
@@ -88,10 +90,12 @@ func TestDecodeAssociationRejects(t *testing.T) {
 		raw string
 	}{
 		"not json":          {associationKey("op-1"), "{"},
-		"unknown state":     {associationKey("op-1"), `{"operation_id":"op-1","request_digest":"d","state":"done"}`},
-		"other operation":   {associationKey("op-1"), `{"operation_id":"op-2","request_digest":"d","state":"pending"}`},
-		"no request digest": {associationKey("op-1"), `{"operation_id":"op-1","state":"pending"}`},
-		"no state":          {associationKey("op-1"), `{"operation_id":"op-1","request_digest":"d"}`},
+		"unknown state":     {associationKey("op-1"), `{"operation_id":"op-1","target_agent":"a","target_scope":"s","request_digest":"d","state":"done"}`},
+		"other operation":   {associationKey("op-1"), `{"operation_id":"op-2","target_agent":"a","target_scope":"s","request_digest":"d","state":"pending"}`},
+		"no request digest": {associationKey("op-1"), `{"operation_id":"op-1","target_agent":"a","target_scope":"s","state":"pending"}`},
+		"no state":          {associationKey("op-1"), `{"operation_id":"op-1","target_agent":"a","target_scope":"s","request_digest":"d"}`},
+		"no target agent":   {associationKey("op-1"), `{"operation_id":"op-1","target_scope":"s","request_digest":"d","state":"pending"}`},
+		"no target scope":   {associationKey("op-1"), `{"operation_id":"op-1","target_agent":"a","request_digest":"d","state":"pending"}`},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -103,10 +107,16 @@ func TestDecodeAssociationRejects(t *testing.T) {
 }
 
 // TestEncodeAssociationShape checks the persisted field names against the
-// agreed association record and that an empty receipt is still present as JSON
-// null rather than silently omitted.
+// agreed association record, that an empty receipt is still present as JSON
+// null rather than silently omitted, and that no body text is stored.
 func TestEncodeAssociationShape(t *testing.T) {
-	raw, err := encodeAssociation(Association{OperationID: "op-1", State: StatePending})
+	raw, err := encodeAssociation(Association{
+		OperationID: "op-1",
+		SessionID:   "s-1",
+		TargetAgent: "agent:dev",
+		TargetScope: "dev:local",
+		State:       StatePending,
+	})
 	if err != nil {
 		t.Fatalf("encodeAssociation: %v", err)
 	}
@@ -115,8 +125,9 @@ func TestEncodeAssociationShape(t *testing.T) {
 		t.Fatalf("stored record is not JSON: %v", err)
 	}
 	for _, field := range []string{
-		"operation_id", "session_id", "request_digest", "state",
-		"created_at", "updated_at", "receipt", "last_error",
+		"operation_id", "session_id", "target_agent", "target_scope",
+		"request_digest", "state", "created_at", "updated_at", "receipt",
+		"last_error",
 	} {
 		if _, ok := decoded[field]; !ok {
 			t.Fatalf("stored record is missing %q: %s", field, raw)
@@ -124,6 +135,12 @@ func TestEncodeAssociationShape(t *testing.T) {
 	}
 	if string(decoded["receipt"]) != "null" {
 		t.Fatalf("empty receipt = %s, want null", decoded["receipt"])
+	}
+	// C7 keeps the non-secret minimum only: no body text, no credential.
+	for _, forbidden := range []string{"content_text", "body", "content", "credential", "token", "secret"} {
+		if _, ok := decoded[forbidden]; ok {
+			t.Fatalf("stored record carries %q: %s", forbidden, raw)
+		}
 	}
 }
 
@@ -141,6 +158,8 @@ func TestSendRequestDigest(t *testing.T) {
 	mutations := map[string]func(*SendRequest){
 		"operation id":  func(r *SendRequest) { r.OperationID = "op-2" },
 		"session id":    func(r *SendRequest) { r.SessionID = "s-2" },
+		"target agent":  func(r *SendRequest) { r.TargetAgent = "agent:other" },
+		"target scope":  func(r *SendRequest) { r.TargetScope = "other:scope" },
 		"premise basis": func(r *SendRequest) { r.PremiseBasis = "basis-8" },
 		"content":       func(r *SendRequest) { r.ContentText = "hello!" },
 	}
@@ -156,27 +175,34 @@ func TestSendRequestDigest(t *testing.T) {
 
 	// A field boundary must not be forgeable by moving characters between
 	// fields.
-	joined := SendRequest{OperationID: "op-1", SessionID: "ab", PremiseBasis: "c", ContentText: "d"}
-	split := SendRequest{OperationID: "op-1", SessionID: "a", PremiseBasis: "bc", ContentText: "d"}
+	joined := SendRequest{OperationID: "op-1", SessionID: "ab", TargetAgent: "a", TargetScope: "s", PremiseBasis: "c", ContentText: "d"}
+	split := SendRequest{OperationID: "op-1", SessionID: "a", TargetAgent: "a", TargetScope: "s", PremiseBasis: "bc", ContentText: "d"}
 	if joined.digest() == split.digest() {
 		t.Fatalf("digest does not separate field boundaries")
 	}
 }
 
-// TestValidationRejectsInternalSpacesInOperationID is a small guard on the key
-// rule: only a control character is rejected, ordinary text is not a client
-// concern.
-func TestValidateOperationID(t *testing.T) {
-	if err := validateOperationID("op-1"); err != nil {
-		t.Fatalf("validateOperationID(op-1) = %v", err)
+// TestValidateLabel is a guard on the bounded-label rule: an empty, over-long
+// or control-laden label is refused before it becomes part of a store key or a
+// recorded association.
+func TestValidateLabel(t *testing.T) {
+	if err := validateLabel("operation id", "op-1"); err != nil {
+		t.Fatalf("validateLabel(op-1) = %v", err)
 	}
-	if err := validateOperationID(""); err == nil {
-		t.Fatalf("empty operation id accepted")
+	if err := validateLabel("operation id", strings.Repeat("a", maxLabelLength)); err != nil {
+		t.Fatalf("a label exactly at the limit was rejected: %v", err)
 	}
-	if err := validateOperationID("op\x001"); err == nil {
-		t.Fatalf("operation id with a control character accepted")
+	cases := map[string]string{
+		"empty":             "",
+		"control character": "op\x001",
+		"newline":           "op\n1",
+		"over the limit":    strings.Repeat("a", maxLabelLength+1),
 	}
-	if err := validateOperationID(strings.Repeat("a", 512)); err != nil {
-		t.Fatalf("long operation id rejected: %v", err)
+	for name, value := range cases {
+		t.Run(name, func(t *testing.T) {
+			if err := validateLabel("operation id", value); err == nil {
+				t.Fatalf("validateLabel(%q) accepted an unusable label", value)
+			}
+		})
 	}
 }

@@ -128,9 +128,23 @@ typed record in the existing key-value store.
 ### Association record
 
 One record per operation identity, stored under `assoc:v1:<operation_id>` as JSON
-with `operation_id`, `session_id`, `request_digest`, `state`, `created_at`,
-`updated_at`, `receipt` and `last_error`. The receipt is the host's admission
-receipt stored verbatim; the client does not restate it.
+with `operation_id`, `session_id`, `target_agent`, `target_scope`,
+`request_digest`, `state`, `created_at`, `updated_at`, `receipt` and
+`last_error`. The receipt is the host's admission receipt stored verbatim; the
+client does not restate it.
+
+The record keeps the non-secret minimum a reconciliation needs — the original
+operation identity, the session, the target agent and scope, and the digest —
+and stores no body text, credential or secret. `target_agent` and `target_scope`
+come from the caller and are persisted with `pending`, before any request is
+issued; they are digested but not sent, because the development host fixes its
+own subject and scope and its admission body accepts neither.
+
+`last_error` is always one line of at most 240 bytes plus an ellipsis, whichever
+branch wrote it: a host answer can make it neither large nor multi-line. The
+non-secret labels this layer stores (operation id, session id, target agent,
+target scope) are bounded at 200 bytes and may not contain control characters,
+so no unbounded value reaches the store key or the record.
 
 `state` is a closed set: `pending` -> `sent` -> (`accepted` | `failed` |
 `unknown`). `accepted` and `failed` are terminal, and `unknown` can still become
@@ -161,15 +175,37 @@ below. A repeated request with the same operation id is answered from the stored
 record: `accepted` and `failed` are returned as they are, and a different request
 under the same id returns `ErrAssociationConflict` without sending.
 
+### Refusal or unknown
+
+Two different questions are answered separately: did the host **decide not to
+admit** this input, or do we merely **not know** the outcome?
+
+- **Definite refusal** (recorded `failed`, no receipt can exist, no lookup is
+  owed): a 4xx answer that names a closed refusal in its body — `invalid`,
+  `unsupported`, `denied`, `conflict`, and the managed-call wire codes
+  `invalid_envelope`, `unauthenticated`, `forbidden`, `binding_conflict`,
+  `position_conflict`, `generation_closed`, `unsupported_contract`,
+  `unsupported_protocol` — and **any 429**, whose closed codes are
+  `capacity_denied` and `resource_denied`. A 429 is a terminal denial even when
+  its body cannot be read, so it must not leave the association in `unknown`
+  forever.
+- **Unknown** (recorded `unknown`, reconciled by one lookup): a transport
+  failure, any 5xx (`503` `recording_unavailable`/`verification_unavailable`,
+  `504` `operation_timeout`, `storage_unavailable`, an `indeterminate` commit), a
+  2xx without an admission receipt, and any body that cannot be classified.
+  `unavailable` is deliberately **not** a refusal: it says a dependency is
+  missing, not that this input was turned away, and a receipt may already exist.
+
+A status code is never read as proof that the input was not admitted, except the
+429 denial the closed table reserves for that meaning.
+
 ### Result unknown
 
-When the host's answer does not prove that the input was not admitted (a
-transport failure, an indeterminate or technical status, or an unreadable body),
-the association becomes `unknown` and is reconciled with exactly one
-`GET /lookup` for the original identity. The input is never sent again under the
-same call. A lookup hit stores the receipt and turns the record `accepted`; a
-lookup gap, refusal or failure leaves it `unknown` and records the gap in
-`last_error`.
+When the host's answer does not prove that the input was not admitted, the
+association becomes `unknown` and is reconciled with exactly one `GET /lookup`
+for the original identity. The input is never sent again under the same call. A
+lookup hit stores the receipt and turns the record `accepted`; a lookup gap,
+refusal or failure leaves it `unknown` and records the gap in `last_error`.
 
 `unknown` therefore means "this may have been applied and no receipt has been
 recovered". It is never reported as zero sends.

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -196,6 +197,8 @@ func testSendRequest() SendRequest {
 	return SendRequest{
 		OperationID:  "op-1",
 		SessionID:    "11111111-1111-4111-8111-111111111111",
+		TargetAgent:  "agent:local",
+		TargetScope:  "dev:local",
 		PremiseBasis: "basis-7",
 		ContentText:  "hello",
 	}
@@ -248,6 +251,9 @@ func TestSenderPersistFailureSendsNothing(t *testing.T) {
 		}
 		if stored.State != StatePending {
 			t.Fatalf("stored state = %q, want %q", stored.State, StatePending)
+		}
+		if stored.TargetAgent != testSendRequest().TargetAgent || stored.TargetScope != testSendRequest().TargetScope {
+			t.Fatalf("pending record does not carry the target agent and scope before sending: %+v", stored)
 		}
 		if want := []State{StatePending, StateSent}; !reflect.DeepEqual(kv.attempts, want) {
 			t.Fatalf("write attempts = %v, want %v", kv.attempts, want)
@@ -306,6 +312,9 @@ func TestSenderAcceptedOnceAndReceiptPersisted(t *testing.T) {
 	}
 	if stored["operation_id"] != "op-1" || stored["session_id"] != testSendRequest().SessionID {
 		t.Fatalf("stored association does not name the operation and session: %v", stored)
+	}
+	if stored["target_agent"] != testSendRequest().TargetAgent || stored["target_scope"] != testSendRequest().TargetScope {
+		t.Fatalf("stored association does not name the target agent and scope: %v", stored)
 	}
 	if stored["request_digest"] == "" || stored["request_digest"] == nil {
 		t.Fatalf("stored association has no request digest: %v", stored)
@@ -511,6 +520,171 @@ func breakConnection(w http.ResponseWriter, r *http.Request) {
 	_ = conn.Close()
 }
 
+// TestSenderUnavailableStaysUnknown is the C7 fix for 503: "unavailable" is
+// not a definite refusal, so the association must go unknown and be reconciled
+// by one lookup instead of being failed and losing a receipt that may exist.
+func TestSenderUnavailableStaysUnknown(t *testing.T) {
+	host := newTestHost(t)
+	sender, store := newTestSender(t, host)
+	host.answer(
+		http.StatusServiceUnavailable,
+		`{"error":"unavailable","reason":"unavailable"}`,
+		http.StatusNotFound,
+		`{"kind":"session-input","found":false,"gap":{"reason":"unknown","scope":"record"}}`,
+	)
+
+	rec, err := sender.Send(context.Background(), testSendRequest())
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if rec.State != StateUnknown {
+		t.Fatalf("state = %q, want %q (last error: %s)", rec.State, StateUnknown, rec.LastError)
+	}
+	if admits, lookups := host.counts(); admits != 1 || lookups != 1 {
+		t.Fatalf("host received %d admissions and %d lookups, want one admission and one reconciliation lookup", admits, lookups)
+	}
+	if stored := storedAssociation(t, store, "op-1"); stored["state"] != string(StateUnknown) {
+		t.Fatalf("stored state = %v, want %q: a 503 must not be recorded as failed", stored["state"], StateUnknown)
+	}
+
+	// Still unknown, still reconciling, never resent and never failed.
+	if _, err := sender.Send(context.Background(), testSendRequest()); err != nil {
+		t.Fatalf("second Send: %v", err)
+	}
+	if admits, lookups := host.counts(); admits != 1 || lookups != 2 {
+		t.Fatalf("second Send received %d admissions and %d lookups, want one admission and two lookups", admits, lookups)
+	}
+	if stored := storedAssociation(t, store, "op-1"); stored["state"] != string(StateUnknown) {
+		t.Fatalf("stored state after replay = %v, want %q", stored["state"], StateUnknown)
+	}
+}
+
+// TestSenderCapacityDeniedIsFailed covers 429 capacity/resource denial: it is a
+// definite refusal, so the association is failed, no lookup is owed, and the
+// identity is not sent again.
+func TestSenderCapacityDeniedIsFailed(t *testing.T) {
+	host := newTestHost(t)
+	sender, store := newTestSender(t, host)
+	host.answer(
+		http.StatusTooManyRequests,
+		`{"error":"capacity_denied","reason":"capacity"}`,
+		http.StatusOK,
+		`{"found":true,"receipt":`+testReceiptJSON+`}`,
+	)
+
+	rec, err := sender.Send(context.Background(), testSendRequest())
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if rec.State != StateFailed {
+		t.Fatalf("state = %q, want %q (last error: %s)", rec.State, StateFailed, rec.LastError)
+	}
+	if want := "refused: capacity_denied/capacity"; rec.LastError != want {
+		t.Fatalf("last error = %q, want %q", rec.LastError, want)
+	}
+	if admits, lookups := host.counts(); admits != 1 || lookups != 0 {
+		t.Fatalf("host received %d admissions and %d lookups, want one admission and no lookup", admits, lookups)
+	}
+	if stored := storedAssociation(t, store, "op-1"); stored["state"] != string(StateFailed) {
+		t.Fatalf("stored state = %v, want %q", stored["state"], StateFailed)
+	}
+
+	if _, err := sender.Send(context.Background(), testSendRequest()); err != nil {
+		t.Fatalf("second Send: %v", err)
+	}
+	if admits, lookups := host.counts(); admits != 1 || lookups != 0 {
+		t.Fatalf("capacity-denied identity was retried: %d admissions and %d lookups", admits, lookups)
+	}
+}
+
+// TestSenderBoundsEveryLastErrorBranch checks that no branch can store a large
+// or multi-line last_error: the lookup gap and the refusal paths both go through
+// the same one-line bound.
+func TestSenderBoundsEveryLastErrorBranch(t *testing.T) {
+	huge := strings.Repeat("9", 4096)
+	multiline := "first line\nsecond line\r\nthird line"
+
+	t.Run("lookup gap", func(t *testing.T) {
+		host := newTestHost(t)
+		sender, store := newTestSender(t, host)
+		host.answer(
+			http.StatusServiceUnavailable,
+			`{"error":"indeterminate","outcome":"indeterminate","stage":"commit"}`,
+			http.StatusNotFound,
+			`{"found":false,"gap":{"reason":"`+huge+multiline+`","scope":"record"}}`,
+		)
+		if _, err := sender.Send(context.Background(), testSendRequest()); err != nil {
+			t.Fatalf("Send: %v", err)
+		}
+		stored := storedAssociation(t, store, "op-1")
+		msg, _ := stored["last_error"].(string)
+		if len(msg) > maxLastErrorLength+3 {
+			t.Fatalf("stored last_error is %d bytes, want at most %d", len(msg), maxLastErrorLength+3)
+		}
+		if strings.ContainsAny(msg, "\n\r") {
+			t.Fatalf("stored last_error is not one line: %q", msg)
+		}
+	})
+
+	t.Run("refusal", func(t *testing.T) {
+		host := newTestHost(t)
+		sender, store := newTestSender(t, host)
+		host.answer(
+			http.StatusBadRequest,
+			`{"error":"invalid","reason":"invalid","message":"`+huge+multiline+`"}`,
+			http.StatusOK,
+			`{}`,
+		)
+		if _, err := sender.Send(context.Background(), testSendRequest()); err != nil {
+			t.Fatalf("Send: %v", err)
+		}
+		stored := storedAssociation(t, store, "op-1")
+		msg, _ := stored["last_error"].(string)
+		if len(msg) > maxLastErrorLength+3 {
+			t.Fatalf("stored last_error is %d bytes, want at most %d", len(msg), maxLastErrorLength+3)
+		}
+		if strings.ContainsAny(msg, "\n\r") {
+			t.Fatalf("stored last_error is not one line: %q", msg)
+		}
+	})
+
+	t.Run("transport", func(t *testing.T) {
+		kv := &failingKV{}
+		sender := NewSender(kv, hostClientForClosedListener(t))
+		if _, err := sender.Send(context.Background(), testSendRequest()); err != nil {
+			t.Fatalf("Send: %v", err)
+		}
+		raw, ok := kv.value(associationKey("op-1"))
+		if !ok {
+			t.Fatalf("association was not stored")
+		}
+		var stored Association
+		if err := json.Unmarshal(raw, &stored); err != nil {
+			t.Fatalf("stored association: %v", err)
+		}
+		if len(stored.LastError) > maxLastErrorLength+3 {
+			t.Fatalf("stored last_error is %d bytes", len(stored.LastError))
+		}
+		if strings.ContainsAny(stored.LastError, "\n\r") {
+			t.Fatalf("stored last_error is not one line: %q", stored.LastError)
+		}
+	})
+}
+
+// hostClientForClosedListener returns a client whose listener is already gone,
+// so every exchange fails in transport.
+func hostClientForClosedListener(t *testing.T) *HostClient {
+	t.Helper()
+	srv := httptest.NewServer(http.NotFoundHandler())
+	addr := srv.URL
+	srv.Close()
+	client, err := NewHostClient(addr)
+	if err != nil {
+		t.Fatalf("NewHostClient(%q): %v", addr, err)
+	}
+	return client
+}
+
 // TestSenderRefusedIsFailed checks a definite domain refusal: it is recorded as
 // failed, never sent again, and never looked up.
 func TestSenderRefusedIsFailed(t *testing.T) {
@@ -583,6 +757,9 @@ func TestSenderRejectsIncompleteRequest(t *testing.T) {
 		"no session id":     func(r *SendRequest) { r.SessionID = "" },
 		"session id escape": func(r *SendRequest) { r.SessionID = "../../lookup" },
 		"session id dotdot": func(r *SendRequest) { r.SessionID = ".." },
+		"no target agent":   func(r *SendRequest) { r.TargetAgent = "" },
+		"no target scope":   func(r *SendRequest) { r.TargetScope = "" },
+		"long operation id": func(r *SendRequest) { r.OperationID = strings.Repeat("a", maxLabelLength+1) },
 		"no premise basis":  func(r *SendRequest) { r.PremiseBasis = "" },
 		"no content text":   func(r *SendRequest) { r.ContentText = "" },
 		"control character": func(r *SendRequest) { r.OperationID = "op\n1" },

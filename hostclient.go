@@ -239,14 +239,93 @@ func (c *HostClient) do(ctx context.Context, method string, u *url.URL, body []b
 	return resp.StatusCode, raw, nil
 }
 
-// domainRefusalReasons is the host's closed domain-refusal vocabulary. Only a
-// body that names one of these reasons is treated as a definite refusal.
-var domainRefusalReasons = map[string]bool{
-	"invalid":     true,
-	"unsupported": true,
-	"denied":      true,
-	"unavailable": true,
-	"conflict":    true,
+// definiteRefusals is the closed set of names that prove the host decided not
+// to admit the input, so no receipt can exist for this identity and a lookup is
+// not owed.
+//
+// The names come from two closed tables, and a body may name one in either its
+// `error` or its `reason` field:
+//
+//   - the development host's refusal reasons (sessioninput.RefusalReason):
+//     invalid, unsupported, denied, conflict;
+//   - the managed-call wire's closed error table, kept with the same meaning:
+//     invalid_envelope, unauthenticated, forbidden, binding_conflict,
+//     position_conflict, generation_closed, unsupported_contract,
+//     unsupported_protocol, capacity, capacity_denied, resource,
+//     resource_denied.
+//
+// Deliberately absent: unavailable, recording_unavailable,
+// verification_unavailable, operation_timeout, storage_unavailable and
+// indeterminate. Those say the dependency or the outcome is unclear, so the
+// input may have been admitted and must be reconciled by identity instead of
+// being called failed. Treating one of them as a refusal would discard a
+// receipt that may exist.
+var definiteRefusals = map[string]bool{
+	"invalid":              true,
+	"unsupported":          true,
+	"denied":               true,
+	"conflict":             true,
+	"invalid_envelope":     true,
+	"unauthenticated":      true,
+	"forbidden":            true,
+	"binding_conflict":     true,
+	"position_conflict":    true,
+	"generation_closed":    true,
+	"unsupported_contract": true,
+	"unsupported_protocol": true,
+	"capacity":             true,
+	"capacity_denied":      true,
+	"resource":             true,
+	"resource_denied":      true,
+}
+
+// definiteRefusal reports whether a body names one of those refusals.
+func definiteRefusal(failure errorBody) bool {
+	return definiteRefusals[failure.Reason] || definiteRefusals[failure.Error]
+}
+
+// refusalName decides whether an answer is a definite refusal, and under which
+// rule:
+//
+//   - 429 is reserved for capacity_denied and resource_denied, so the status
+//     alone is a definite refusal even when the body is unreadable. A denial
+//     that is terminal must not leave the association in unknown forever.
+//   - any 5xx is never proof of non-admission: 503/504 mean the recording,
+//     verification or operation is unavailable or timed out, and a status code
+//     is not evidence that the input was not admitted.
+//   - a 4xx that names a closed refusal in its body is a definite refusal.
+//   - a 2xx is handled by the caller, and anything else is indeterminate.
+func refusalName(status int, failure errorBody) string {
+	if status == http.StatusTooManyRequests {
+		return oneLine(refusalLabel(status, failure))
+	}
+	if status >= http.StatusInternalServerError || status < http.StatusBadRequest {
+		return ""
+	}
+	if !definiteRefusal(failure) {
+		return ""
+	}
+	return oneLine(refusalLabel(status, failure))
+}
+
+// refusalLabel renders "<code>/<reason>" from the fields the body actually sets,
+// always as one bounded line. A 429 without a usable body is labelled by the
+// status it is reserved for.
+func refusalLabel(status int, failure errorBody) string {
+	code, reason := oneLine(failure.Error), oneLine(failure.Reason)
+	if code == "" && status == http.StatusTooManyRequests {
+		code = "capacity_denied"
+	}
+	switch {
+	case code != "" && reason != "":
+		return code + "/" + reason
+	case code != "":
+		return code
+	case reason != "":
+		return reason
+	default:
+		return fmt.Sprintf("status %d", status)
+	}
 }
 
 // classifyAdmit maps one answer to a definite acceptance, a definite domain
@@ -264,12 +343,13 @@ func classifyAdmit(status int, raw []byte) AdmitResult {
 		}
 	}
 	var failure errorBody
-	if json.Unmarshal(raw, &failure) == nil && domainRefusalReasons[failure.Reason] {
-		return AdmitResult{Kind: AdmitRefused, Refusal: failure.Error + "/" + failure.Reason}
+	_ = json.Unmarshal(raw, &failure) // best effort: an unreadable body is not a refusal, except on 429
+	if name := refusalName(status, failure); name != "" {
+		return AdmitResult{Kind: AdmitRefused, Refusal: name}
 	}
 	return AdmitResult{
 		Kind:   AdmitIndeterminate,
-		Detail: fmt.Sprintf("status %d: %s", status, snippet(raw)),
+		Detail: fmt.Sprintf("status %d: %s", status, oneLine(string(raw))),
 	}
 }
 
@@ -285,32 +365,17 @@ func classifyLookup(status int, raw []byte) LookupResult {
 			return LookupResult{Kind: LookupIndeterminate, Detail: "found without an admission receipt"}
 		}
 		if resp.Gap != nil {
-			return LookupResult{Kind: LookupGap, Gap: resp.Gap.Reason + "/" + resp.Gap.Scope}
+			return LookupResult{Kind: LookupGap, Gap: oneLine(resp.Gap.Reason + "/" + resp.Gap.Scope)}
 		}
-		if domainRefusalReasons[resp.Reason] {
-			return LookupResult{Kind: LookupRefused, Refusal: resp.Error + "/" + resp.Reason}
-		}
+	}
+	failure := errorBody{Error: resp.Error, Reason: resp.Reason}
+	if name := refusalName(status, failure); name != "" {
+		return LookupResult{Kind: LookupRefused, Refusal: name}
 	}
 	return LookupResult{
 		Kind:   LookupIndeterminate,
-		Detail: fmt.Sprintf("status %d: %s", status, snippet(raw)),
+		Detail: fmt.Sprintf("status %d: %s", status, oneLine(string(raw))),
 	}
-}
-
-// snippet renders an unclassified body for last_error: one bounded line, so a
-// stored association cannot grow with an arbitrary response.
-func snippet(raw []byte) string {
-	const limit = 200
-	s := string(bytes.Map(func(r rune) rune {
-		if r == '\n' || r == '\r' || r == '\t' {
-			return ' '
-		}
-		return r
-	}, raw))
-	if len(s) > limit {
-		return s[:limit] + "..."
-	}
-	return s
 }
 
 // admitInputBody is the whole request body of POST /sessions/{id}/inputs. The

@@ -35,20 +35,38 @@ type KVStore interface {
 
 // SendRequest is one session input addressed to an existing session. It is the
 // whole request: the sender digests it and never rewrites it afterwards.
+//
+// TargetAgent and TargetScope are the non-secret labels of the agent and scope
+// the input is aimed at. They are persisted with the association before the
+// request is issued, so a later reconciliation knows what the original
+// operation was for; they are not sent, because the development host fixes its
+// own subject and scope. Neither may carry a credential.
 type SendRequest struct {
 	OperationID  string
 	SessionID    string
+	TargetAgent  string
+	TargetScope  string
 	PremiseBasis string
 	ContentText  string
 }
 
 // validate rejects an incomplete or unusable request before anything is stored
-// or sent.
+// or sent. Every stored label is bounded here, so no unbounded value reaches
+// the store key or the association record.
 func (r SendRequest) validate() error {
-	if err := validateOperationID(r.OperationID); err != nil {
+	if err := validateLabel("operation id", r.OperationID); err != nil {
+		return err
+	}
+	if err := validateLabel("session id", r.SessionID); err != nil {
 		return err
 	}
 	if err := validatePathSegment("session id", r.SessionID); err != nil {
+		return err
+	}
+	if err := validateLabel("target agent", r.TargetAgent); err != nil {
+		return err
+	}
+	if err := validateLabel("target scope", r.TargetScope); err != nil {
 		return err
 	}
 	if r.PremiseBasis == "" {
@@ -70,6 +88,8 @@ func (r SendRequest) digest() string {
 		hostKindSessionInput,
 		r.OperationID,
 		r.SessionID,
+		r.TargetAgent,
+		r.TargetScope,
 		r.PremiseBasis,
 		r.ContentText,
 	} {
@@ -147,6 +167,8 @@ func (s *Sender) Send(ctx context.Context, req SendRequest) (Association, error)
 		rec = Association{
 			OperationID:   req.OperationID,
 			SessionID:     req.SessionID,
+			TargetAgent:   req.TargetAgent,
+			TargetScope:   req.TargetScope,
 			RequestDigest: digest,
 			State:         StatePending,
 			CreatedAt:     created,
@@ -258,11 +280,14 @@ func (s *Sender) load(key string) (Association, bool, error) {
 }
 
 // store persists one association after checking that the write only moves the
-// record forward through the closed state set.
+// record forward through the closed state set. It is the single choke point for
+// last_error: every branch is flattened to one bounded line here, so no path
+// can store an unbounded or multi-line account.
 func (s *Sender) store(key string, rec Association) error {
 	if !rec.State.valid() {
 		return fmt.Errorf("client sender: refusing to store state %q", rec.State)
 	}
+	rec.LastError = oneLine(rec.LastError)
 	if current, found, err := s.load(key); err != nil {
 		return err
 	} else if found && !stateTransitionAllowed(current.State, rec.State) {

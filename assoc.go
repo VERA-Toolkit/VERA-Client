@@ -3,17 +3,32 @@
 package client
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // associationKeyPrefix namespaces one send association in the key-value store.
 // The encoding version is part of the key, so a later change can be stored
 // side by side instead of rewriting existing records.
 const associationKeyPrefix = "assoc:v1:"
+
+const (
+	// maxLabelLength bounds every non-secret label this layer stores: the
+	// operation id (which becomes part of the store key), the session id, and
+	// the target agent and scope. A longer value is refused before anything is
+	// stored or sent.
+	maxLabelLength = 200
+
+	// maxLastErrorLength bounds the stored last_error, so a recorded
+	// association cannot grow with an arbitrary host answer. Every branch that
+	// writes last_error passes through oneLine.
+	maxLastErrorLength = 240
+)
 
 // State is the send state of one association. The set is closed and only moves
 // forward:
@@ -33,7 +48,8 @@ const (
 	StateSent State = "sent"
 	// StateAccepted means the host returned an admission receipt.
 	StateAccepted State = "accepted"
-	// StateFailed means the host refused the input for a domain reason.
+	// StateFailed means the host refused the input for a definite reason, so no
+	// receipt can exist for this identity and a lookup is not owed.
 	StateFailed State = "failed"
 	// StateUnknown means the request may have been applied and no receipt has
 	// been recovered yet. It never means "nothing was sent".
@@ -72,12 +88,23 @@ func stateTransitionAllowed(from, to State) bool {
 // only thing that says what this client did, and it is stored under
 // assoc:v1:<operation_id> before the request it describes is issued.
 //
+// It keeps the non-secret minimum a reconciliation needs: the original
+// operation identity, the session, the target agent and scope, the request
+// digest, the state, the receipt and a bounded account of the last problem. It
+// holds no body text, no credential and no secret.
+//
+// TargetAgent and TargetScope name where the input was aimed. They are recorded
+// and digested but not sent: the development host fixes its own subject and
+// scope, and its admission body accepts neither.
+//
 // Receipt holds the host's admission receipt verbatim; this client does not
-// restate the host's receipt shape. LastError is a short, single-line account
-// of why the association is not accepted.
+// restate the host's receipt shape. LastError is always one bounded line
+// (oneLine), whatever branch wrote it.
 type Association struct {
 	OperationID   string          `json:"operation_id"`
 	SessionID     string          `json:"session_id"`
+	TargetAgent   string          `json:"target_agent"`
+	TargetScope   string          `json:"target_scope"`
 	RequestDigest string          `json:"request_digest"`
 	State         State           `json:"state"`
 	CreatedAt     string          `json:"created_at"`
@@ -96,21 +123,48 @@ func timestamp(t time.Time) string {
 	return t.UTC().Format(time.RFC3339Nano)
 }
 
-// validateOperationID rejects identities that cannot be stored as a key or
-// replayed as a lookup query without ambiguity. The sender does not impose a
-// length limit: the store and the host own their own bounds.
-func validateOperationID(id string) error {
-	if id == "" {
-		return fmt.Errorf("client sender: operation id is empty")
+// validateLabel rejects an empty, over-long or control-laden non-secret label.
+// The length bound is this layer's own: an operation id becomes part of a store
+// key and every label is copied into the association record, so neither the
+// store nor the host is asked to absorb an unbounded value.
+func validateLabel(name, value string) error {
+	if value == "" {
+		return fmt.Errorf("client sender: %s is empty", name)
 	}
-	if strings.IndexFunc(id, unicode.IsControl) >= 0 {
-		return fmt.Errorf("client sender: operation id %q contains a control character", id)
+	if len(value) > maxLabelLength {
+		return fmt.Errorf("client sender: %s is %d bytes, above the %d byte limit", name, len(value), maxLabelLength)
+	}
+	if strings.IndexFunc(value, unicode.IsControl) >= 0 {
+		return fmt.Errorf("client sender: %s %q contains a control character", name, value)
 	}
 	return nil
 }
 
+// oneLine flattens s into a single line bounded by maxLastErrorLength, without
+// splitting a UTF-8 sequence. Every path that writes last_error passes through
+// it, so a host answer cannot make a stored association large or multi-line.
+func oneLine(s string) string {
+	flat := string(bytes.Map(func(r rune) rune {
+		switch r {
+		case '\n', '\r', '\t':
+			return ' '
+		}
+		return r
+	}, []byte(s)))
+	flat = strings.TrimSpace(flat)
+	if len(flat) <= maxLastErrorLength {
+		return flat
+	}
+	cut := maxLastErrorLength
+	for cut > 0 && !utf8.RuneStart(flat[cut]) {
+		cut--
+	}
+	return flat[:cut] + "..."
+}
+
 // decodeAssociation parses one stored record and rejects a state outside the
-// closed set or a record that no longer names its own key.
+// closed set, a record that no longer names its own key, or a record missing
+// the non-secret material a reconciliation needs.
 func decodeAssociation(key string, raw []byte) (Association, error) {
 	var rec Association
 	if err := json.Unmarshal(raw, &rec); err != nil {
@@ -124,6 +178,9 @@ func decodeAssociation(key string, raw []byte) (Association, error) {
 	}
 	if rec.RequestDigest == "" {
 		return Association{}, fmt.Errorf("%w: %s has no request digest", ErrCorrupt, key)
+	}
+	if rec.TargetAgent == "" || rec.TargetScope == "" {
+		return Association{}, fmt.Errorf("%w: %s has no target agent or scope", ErrCorrupt, key)
 	}
 	return rec, nil
 }

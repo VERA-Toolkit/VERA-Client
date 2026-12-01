@@ -9,3 +9,8 @@
   pending/sent/accepted/failed/unknown state set, a loopback-only HTTP client for
   the two routes it uses, and identity lookup instead of blind resend when the
   result is unknown.
+- Split "definitely refused" from "outcome unknown" by the closed tables: 429
+  `capacity_denied`/`resource_denied` is a terminal denial, while 503/504,
+  `unavailable` and any unclassifiable answer make the association unknown and
+  keep it reconcilable. The association also records the non-secret target agent
+  and scope, and `last_error` is bounded to one line on every branch.
