@@ -5,6 +5,7 @@ package hostapi
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -555,5 +556,141 @@ func TestUnresolvedIndexFullRefusesCreation(t *testing.T) {
 	}
 	if creates, _, _ := agent.counts(); creates != 50 {
 		t.Fatalf("creates = %d, want 50; the refused operation must not reach the Agent", creates)
+	}
+}
+
+// failSecondAssocPutKV fails the second association write, which is the sender's
+// "sent" marker. The pending write succeeds, so the sender can prove that no
+// request was issued.
+type failSecondAssocPutKV struct {
+	*testKV
+	mu   sync.Mutex
+	puts int
+}
+
+func (k *failSecondAssocPutKV) Put(key string, value []byte) error {
+	if strings.HasPrefix(key, "assoc:v1:") {
+		k.mu.Lock()
+		k.puts++
+		n := k.puts
+		k.mu.Unlock()
+		if n == 2 {
+			return errors.New("sent write failed")
+		}
+	}
+	return k.testKV.Put(key, value)
+}
+
+// TestInputNotSentPendingReturns500NotSent checks that a sender error that
+// proves zero sends is a 500 with state not-sent, even when the durable record
+// is pending.
+func TestInputNotSentPendingReturns500NotSent(t *testing.T) {
+	agent := &fakeAgent{
+		input: func(id, op, text string) (int, string) {
+			return http.StatusOK, `{"accepted":true,"receipt":{"session_id":"s-1"}}`
+		},
+	}
+	agentSrv := agent.start(t)
+	srv := newHost(t, &failSecondAssocPutKV{testKV: newTestKV()}, agentSrv.URL)
+
+	status, body := call(t, srv, http.MethodPost, "/api/sessions/s-1/inputs", map[string]string{
+		"operation_id": "not-sent-1",
+		"content_text": "hello",
+	})
+	if status != http.StatusInternalServerError || body["state"] != "not-sent" {
+		t.Fatalf("input = %d %+v, want 500 not-sent", status, body)
+	}
+	if _, inputs, _ := agent.counts(); inputs != 0 {
+		t.Fatalf("inputs = %d, want zero requests", inputs)
+	}
+}
+
+// TestInputConflictWritesNoState checks that an operation already bound to
+// another session returns 409 without writing a pending entry into the wrong
+// session's state key.
+func TestInputConflictWritesNoState(t *testing.T) {
+	kv := newTestKV()
+	agent := &fakeAgent{
+		input: func(id, op, text string) (int, string) {
+			return http.StatusOK, `{"accepted":true,"receipt":{"session_id":"` + id + `"}}`
+		},
+	}
+	agentSrv := agent.start(t)
+	srv := newHost(t, kv, agentSrv.URL)
+
+	status, body := call(t, srv, http.MethodPost, "/api/sessions/s-other/inputs", map[string]string{
+		"operation_id": "bound-1",
+		"content_text": "first",
+	})
+	if status != http.StatusOK || body["state"] != "accepted" {
+		t.Fatalf("first input = %d %+v", status, body)
+	}
+
+	status, body = call(t, srv, http.MethodPost, "/api/sessions/s-1/inputs", map[string]string{
+		"operation_id": "bound-1",
+		"content_text": "second",
+	})
+	if status != http.StatusConflict {
+		t.Fatalf("conflicting input = %d %+v, want 409", status, body)
+	}
+	if _, inputs, _ := agent.counts(); inputs != 1 {
+		t.Fatalf("inputs = %d, want the conflicted request not to reach the Agent", inputs)
+	}
+	if _, found, err := client.NewSessionJournal(kv).LoadSession("s-1"); err != nil || found {
+		t.Fatalf("wrong session state was written: found=%v err=%v", found, err)
+	}
+	st, found, err := client.NewSessionJournal(kv).LoadSession("s-other")
+	if err != nil || !found || len(st.Inputs) != 1 || st.Inputs[0].OperationID != "bound-1" {
+		t.Fatalf("bound session state = %+v, found=%v, err=%v", st, found, err)
+	}
+}
+
+// fillUnresolvedIndex creates 50 unknown creations, filling the bounded index.
+func fillUnresolvedIndex(t *testing.T, srv *httptest.Server) {
+	t.Helper()
+	for i := 0; i < 50; i++ {
+		status, body := call(t, srv, http.MethodPost, "/api/sessions", map[string]string{
+			"operation_id": fmt.Sprintf("fill-%02d", i),
+		})
+		if status != http.StatusAccepted || body["state"] != "unknown" {
+			t.Fatalf("fill %d = %d %+v", i, status, body)
+		}
+	}
+}
+
+// TestIndexFullKeepsSentUnknownState checks that a full index on an existing
+// sent/unknown creation returns 500 with that state, not 507 not-sent.
+func TestIndexFullKeepsSentUnknownState(t *testing.T) {
+	kv := newTestKV()
+	agent := &fakeAgent{
+		create: func(op string) (int, string) {
+			return http.StatusServiceUnavailable, `{"error":"indeterminate"}`
+		},
+		lookup: func(kind, id string) (int, string) {
+			return http.StatusNotFound, `{"found":false,"gap":{"reason":"unknown","scope":"record"}}`
+		},
+	}
+	agentSrv := agent.start(t)
+	srv := newHost(t, kv, agentSrv.URL)
+	fillUnresolvedIndex(t, srv)
+	createsBefore, _, _ := agent.counts()
+
+	journal := client.NewSessionJournal(kv)
+	for _, state := range []client.State{client.StateSent, client.StateUnknown} {
+		operationID := "legacy-" + string(state)
+		if err := journal.SaveCreation(client.CreationRecord{OperationID: operationID, State: state}); err != nil {
+			t.Fatalf("seed %s: %v", state, err)
+		}
+		status, body := call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": operationID})
+		if status != http.StatusInternalServerError {
+			t.Fatalf("%s create = %d %+v, want 500", state, status, body)
+		}
+		if body["state"] != string(state) {
+			t.Fatalf("%s create state = %v, want %q", state, body["state"], state)
+		}
+	}
+	createsAfter, _, _ := agent.counts()
+	if createsAfter != createsBefore {
+		t.Fatalf("Agent creates = %d -> %d; the refused operations must not reach it", createsBefore, createsAfter)
 	}
 }

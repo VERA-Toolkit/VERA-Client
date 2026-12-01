@@ -227,7 +227,7 @@ func (h *handler) createSession(w http.ResponseWriter, r *http.Request) {
 			// No request was issued, or the outcome could not be recorded. An
 			// index failure on a pending/empty record proves zero sends; a
 			// sent/unknown record keeps its honest state.
-			if errors.Is(err, client.ErrCreationIndexFull) {
+			if errors.Is(err, client.ErrCreationIndexFull) && (rec.State == "" || rec.State == client.StatePending) {
 				resp.State = "not-sent"
 				writeJSON(w, http.StatusInsufficientStorage, resp)
 				return
@@ -351,6 +351,18 @@ func (h *handler) sendInput(w http.ResponseWriter, r *http.Request) {
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
+
+	// Refuse an operation already bound to another session before writing a
+	// pending entry into this session's index. The single-host lock and h.mu make
+	// this pre-check reliable; the post-Send check below remains as a guard.
+	if existing, found, err := h.sender.Association(operationID); err != nil {
+		writeError(w, http.StatusInternalServerError, "local_state_unreadable", err.Error()+"; no request was issued")
+		return
+	} else if found && existing.SessionID != "" && existing.SessionID != sessionID {
+		writeError(w, http.StatusConflict, "association_conflict", "this operation id belongs to another session")
+		return
+	}
+
 	if _, err := h.journal.NoteInput(sessionID, operationID, client.StatePending, ""); err != nil {
 		writeError(w, http.StatusInternalServerError, "local_state_not_durable", err.Error()+"; no request was issued")
 		return
@@ -365,7 +377,6 @@ func (h *handler) sendInput(w http.ResponseWriter, r *http.Request) {
 		ContentText:  req.ContentText,
 	})
 	if sendErr != nil && assoc.SessionID != "" && assoc.SessionID != sessionID {
-		_, _ = h.journal.NoteInput(sessionID, operationID, client.StatePending, "association conflict: this operation id belongs to another session")
 		writeError(w, http.StatusConflict, "association_conflict", "this operation id belongs to another session")
 		return
 	}
@@ -374,8 +385,13 @@ func (h *handler) sendInput(w http.ResponseWriter, r *http.Request) {
 	if sendErr != nil {
 		resp.Error = sendErr.Error()
 	}
+	if errors.Is(sendErr, client.ErrNotSent) {
+		// The sender proved zero sends, even when a pending record exists.
+		resp.State = "not-sent"
+		writeJSON(w, http.StatusInternalServerError, resp)
+		return
+	}
 	if assoc.State == "" {
-		// ErrNotSent: the index already holds pending and nothing was issued.
 		resp.State = "not-sent"
 		writeJSON(w, http.StatusInternalServerError, resp)
 		return

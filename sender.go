@@ -127,6 +127,17 @@ func NewSender(kv KVStore, client *HostClient) *Sender {
 	return &Sender{kv: kv, client: client}
 }
 
+// Association reads the durable association for operationID without issuing any
+// request. A missing record is not an error. The local host uses it to refuse an
+// input aimed at a different session before writing a pending entry into that
+// session's state index.
+func (s *Sender) Association(operationID string) (Association, bool, error) {
+	if err := validateLabel("operation id", operationID); err != nil {
+		return Association{}, false, err
+	}
+	return s.load(associationKey(operationID))
+}
+
 // Send records one session input and sends it at most once.
 //
 // The returned association is the durable record after the call. A nil error
