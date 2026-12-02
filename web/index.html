@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>VERA Client — development host</title>
+<title>VERA Client — local development host</title>
 <style>
   :root {
     color-scheme: light;
@@ -96,9 +96,16 @@
 <body>
 <header>
   <h1>VERA Client</h1>
-  <p class="warning" role="note">DEVELOPMENT ONLY — unauthenticated, unisolated. Loopback only, no transport security, not a security boundary.</p>
+  <p class="warning" role="note">LOCAL DEVELOPMENT ONLY — loopback-only, same-origin-checked. No authentication, no isolation, no transport security; not a security boundary.</p>
 </header>
 <main>
+  <section class="panel" aria-labelledby="health-heading">
+    <h2 id="health-heading">Host health</h2>
+    <p class="hint">Read-only status of this local host and the Agent development host. Model and tool call counters must stay 0 in this batch.</p>
+    <button id="health-check" class="secondary" type="button">Check health</button>
+    <p id="health-state" class="state" role="status" aria-live="polite">Health not checked yet.</p>
+  </section>
+
   <section class="panel" aria-labelledby="create-heading">
     <h2 id="create-heading">New session</h2>
     <p class="hint">A session is created through the Agent. The creation operation identity is stored before it is sent and is reused when you press the button again.</p>
@@ -115,7 +122,7 @@
 
   <section class="panel" aria-labelledby="unresolved-heading">
     <h2 id="unresolved-heading">Unresolved creations</h2>
-    <p class="hint">Recovered from the bounded local index. "Look up" only asks the Agent by the original creation identity; it never sends a new creation.</p>
+    <p class="hint">Recovered from the bounded local index. "Look up" only asks the Agent by the original creation identity; it never sends a new creation and does not change local state.</p>
     <p id="unresolved-state" class="state" role="status" aria-live="polite">No unresolved creations.</p>
     <ul id="unresolved" aria-label="Unresolved creation operations"></ul>
   </section>
@@ -151,15 +158,36 @@ function writePendingInput(value) {
   else localStorage.removeItem(KEYS.pendingInput);
 }
 async function api(path, init) {
+  // Relative URL: the browser sends the same-origin Origin automatically on
+  // POST and the server checks it. Never forge an Origin header here.
   const response = await fetch(path, { headers: { "Accept": "application/json", "Content-Type": "application/json" }, ...init });
   let body;
-  try { body = await response.json(); } catch { body = { error: "unreadable response" }; }
+  try { body = await response.json(); } catch { body = { outcome: "unreadable" }; }
   return { status: response.status, body };
 }
 function addLine(list, text) {
   const item = document.createElement("li");
   item.textContent = text;
   list.append(item);
+}
+function refusalText(refusal) {
+  if (!refusal) return "refused";
+  return refusal.code + (refusal.reason ? "/" + refusal.reason : "");
+}
+function renderHealth(body) {
+  if (body.status === "ok" && body.agent) {
+    byId("health-state").textContent = "ok · agent " + body.agent.instance_id + " · schema " + body.agent.schema_version + " · model calls " + body.agent.model_calls + " · tool calls " + body.agent.tool_calls;
+    return;
+  }
+  byId("health-state").textContent = "degraded · " + (body.agent_error || "Agent unavailable");
+}
+async function loadHealth() {
+  try {
+    const { body } = await api("/api/health");
+    renderHealth(body);
+  } catch (error) {
+    byId("health-state").textContent = "Health request failed: " + error.message;
+  }
 }
 function renderInputs(local) {
   const list = byId("inputs");
@@ -169,18 +197,25 @@ function renderInputs(local) {
     return;
   }
   for (const input of local.inputs) {
-    addLine(list, input.state + " · " + input.operation_id + (input.last_error ? " · " + input.last_error : "") + " · updated " + input.updated_at);
+    addLine(list, input.state + " · " + input.operation_id);
   }
 }
 async function loadSession(id) {
   if (!id) { byId("selected-state").textContent = "No session selected."; renderInputs(null); return; }
   const { body } = await api("/api/sessions/" + encodeURIComponent(id));
-  if (body && body.session_id) {
-    byId("selected-state").textContent = "Selected session " + body.session_id + (body.created_at ? " (created " + body.created_at + ")" : "");
+  if (body.outcome === "found" && body.session) {
+    const session = body.session;
+    byId("selected-state").textContent = "Selected " + session.title + " (" + session.session_id + ", created " + session.created_at + ")";
     renderInputs(body.local);
+  } else if (body.outcome === "gap") {
+    byId("selected-state").textContent = "Session " + id + " is not available: gap/" + (body.gap ? body.gap.reason : "unknown");
+    renderInputs(body.local);
+  } else if (body.outcome === "refused") {
+    byId("selected-state").textContent = "Session " + id + " refused: " + refusalText(body.refusal);
+    renderInputs(null);
   } else {
-    byId("selected-state").textContent = "Session " + id + ": " + (body.state || body.error || "unknown state") + (body.detail ? " — " + body.detail : "");
-    renderInputs(body ? body.local : null);
+    byId("selected-state").textContent = "Session " + id + ": " + (body.outcome || "unknown outcome") + (body.detail ? " — " + body.detail : "");
+    renderInputs(body.local);
   }
 }
 function renderUnresolved(records, error) {
@@ -203,25 +238,34 @@ function renderUnresolved(records, error) {
     button.type = "button";
     button.className = "secondary";
     button.textContent = "Look up original operation";
-    button.addEventListener("click", () => reconcileCreation(rec.operation_id));
+    button.addEventListener("click", () => lookupCreation(rec.operation_id));
     item.append(text, document.createElement("br"), button);
     list.append(item);
   }
 }
-async function reconcileCreation(operationID) {
+async function lookupCreation(operationID) {
   byId("unresolved-state").textContent = "Looking up operation " + operationID + " by its original identity…";
   try {
-    const { body } = await api("/api/creations/" + encodeURIComponent(operationID) + "/reconcile", { method: "POST" });
-    if (body.state === "accepted") {
-      byId("unresolved-state").textContent = "Operation " + operationID + " resolved to session " + body.session_id + ". Nothing was resent.";
+    const { body } = await api("/api/lookup?kind=session-create&id=" + encodeURIComponent(operationID));
+    if (body.outcome === "found") {
+      const finding = body.finding || {};
+      const session = finding.session || (finding.receipt && finding.receipt.session);
+      if (session && session.session_id) {
+        await loadList();
+        byId("unresolved-state").textContent = "Operation " + operationID + " belongs to " + session.title + " (" + session.session_id + "). This was a read-only lookup; nothing was resent and the local index is unchanged.";
+        await selectSession(session.session_id);
+      } else {
+        byId("unresolved-state").textContent = "Operation " + operationID + " was found but the answer named no session. Nothing was resent.";
+      }
+    } else if (body.outcome === "gap") {
       await loadList();
-      await selectSession(body.session_id);
-    } else if (body.state === "failed") {
-      byId("unresolved-state").textContent = "Operation " + operationID + " is a definite refusal; it was removed from the unresolved index.";
-      await loadList();
+      byId("unresolved-state").textContent = "Operation " + operationID + " has a gap: " + (body.gap ? body.gap.reason + "/" + body.gap.scope : "unknown") + ". Nothing was resent.";
+    } else if (body.outcome === "refused") {
+      byId("unresolved-state").textContent = "Lookup refused: " + refusalText(body.refusal) + ". Nothing was resent.";
+    } else if (body.outcome === "unknown") {
+      byId("unresolved-state").textContent = "Lookup outcome unknown (" + (body.stage || "agent-unreachable") + "). It stays in the index; nothing was resent.";
     } else {
-      byId("unresolved-state").textContent = "Operation " + operationID + ": " + (body.state || "unknown") + (body.last_error ? " — " + body.last_error : "") + ". It stays in the index; nothing was resent.";
-      await loadList();
+      byId("unresolved-state").textContent = "Lookup returned " + (body.outcome || "an unreadable answer") + ". Nothing was resent.";
     }
   } catch (error) {
     byId("unresolved-state").textContent = "Lookup failed: " + error.message + ". Nothing was resent.";
@@ -231,8 +275,8 @@ async function loadList() {
   const { body } = await api("/api/sessions?limit=50");
   const list = byId("sessions");
   list.replaceChildren();
-  if (!Array.isArray(body.sessions)) {
-    byId("list-state").textContent = "Session list failed: " + (body.error || body.detail || "unknown error");
+  if (body.outcome !== "listed" || !Array.isArray(body.sessions)) {
+    byId("list-state").textContent = "Session list failed: " + (body.outcome === "refused" ? refusalText(body.refusal) : (body.detail || body.outcome || "unknown error"));
     return;
   }
   renderUnresolved(body.unresolved_creations, body.unresolved_creations_error);
@@ -242,7 +286,7 @@ async function loadList() {
     const button = document.createElement("button");
     button.type = "button";
     const local = session.local && Array.isArray(session.local.inputs) ? session.local.inputs.length + " known input(s)" : "not tracked locally";
-    button.textContent = session.session_id + " · " + local;
+    button.textContent = session.title + " · " + session.session_id + " · " + local;
     if (session.session_id === selected) button.setAttribute("aria-current", "true");
     button.addEventListener("click", () => selectSession(session.session_id));
     item.append(button);
@@ -263,29 +307,36 @@ async function createSession() {
   byId("create-state").textContent = "Creating with operation " + operationID + "…";
   try {
     const { body } = await api("/api/sessions", { method: "POST", body: JSON.stringify({ operation_id: operationID }) });
-    if (body.state === "accepted") {
+    if (body.outcome === "created" || body.outcome === "replayed") {
       localStorage.removeItem(KEYS.pendingCreate);
-      byId("create-state").textContent = "Session " + body.session_id + " " + (body.replayed ? "already existed for" : "was created for") + " operation " + body.operation_id + "." + (body.error ? " Local state warning: " + body.error : "");
+      const session = body.receipt && body.receipt.session ? body.receipt.session : null;
+      const title = session ? session.title + " (" + session.session_id + ")" : "an unnamed session";
+      byId("create-state").textContent = title + (body.outcome === "replayed" ? " already existed for" : " was created for") + " operation " + operationID + ".";
       await loadList();
-      await selectSession(body.session_id);
-    } else if (body.state === "failed") {
+      if (session) await selectSession(session.session_id);
+    } else if (body.outcome === "refused") {
       localStorage.removeItem(KEYS.pendingCreate);
-      byId("create-state").textContent = "Creation refused (" + (body.last_error || body.error) + "). Operation " + operationID + " is final and was not retried.";
-    } else if (body.state === "not-sent") {
-      byId("create-state").textContent = "Nothing was sent: " + (body.error || "the local creation record could not be stored") + ". Operation " + operationID + " is kept; pressing Create session retries it.";
+      byId("create-state").textContent = "Creation refused (" + refusalText(body.refusal) + "). Operation " + operationID + " is final and was not retried.";
+    } else if (body.outcome === "not-sent") {
+      byId("create-state").textContent = "Nothing was sent: " + (body.reason || "the local creation record could not be stored") + ". Operation " + operationID + " is kept; pressing Create session retries it.";
+    } else if (body.outcome === "unknown") {
+      byId("create-state").textContent = "Outcome unknown for operation " + operationID + " (" + (body.stage || "commit") + "). Press Create session again to reconcile the same identity; no second session will be created.";
     } else {
-      byId("create-state").textContent = "Outcome unknown for operation " + operationID + ". Press Create session again to reconcile the same identity; no second session will be created." + (body.detail ? " " + body.detail : "");
+      byId("create-state").textContent = "Creation returned " + (body.outcome || "an unreadable answer") + ". Operation " + operationID + " is kept.";
     }
   } catch (error) {
     byId("create-state").textContent = "Request failed before a state was read: " + error.message + ". Operation " + operationID + " is kept and reused on the next attempt.";
   }
 }
 function describeInput(body) {
-  const base = "Operation " + (body.operation_id || "") + ": " + (body.state || body.error || "unknown state") + ".";
-  if (body.state === "not-sent") return base + " Nothing was sent. " + (body.error || "");
-  if (body.state === "accepted") return base + " The Agent acknowledged the input; this is a receipt, not a model answer.";
-  if (body.state === "unknown") return base + " " + (body.last_error || "No receipt recovered yet.") + " Press Send input again to reconcile the same operation, never a new one.";
-  return base + (body.last_error || body.detail || body.error ? " " + (body.last_error || body.detail || body.error) : "");
+  if (body.outcome === "accepted" || body.outcome === "replayed") {
+    const digest = body.receipt && body.receipt.content ? body.receipt.content.digest : "";
+    return "Operation " + (body.receipt && body.receipt.operation ? body.receipt.operation.id : "") + ": " + body.outcome + ". The Agent acknowledged the input" + (digest ? " with " + digest : "") + "; this is a receipt, not a model answer.";
+  }
+  if (body.outcome === "refused") return "Input refused: " + refusalText(body.refusal) + ".";
+  if (body.outcome === "not-sent") return "Nothing was sent: " + (body.reason || "the local association could not be stored") + ".";
+  if (body.outcome === "unknown") return "Outcome unknown (" + (body.stage || "commit") + "). Press Send input again to reconcile the same operation, never a new one.";
+  return "Input returned " + (body.outcome || "an unreadable answer") + ".";
 }
 async function sendInput(event) {
   event.preventDefault();
@@ -305,9 +356,9 @@ async function sendInput(event) {
   try {
     const { body } = await api("/api/sessions/" + encodeURIComponent(selected) + "/inputs", { method: "POST", body: JSON.stringify({ operation_id: pending.operation_id, content_text: pending.content_text }) });
     byId("send-state").textContent = describeInput(body);
-    if (body.state === "accepted" || body.state === "failed") {
+    if (body.outcome === "accepted" || body.outcome === "replayed" || body.outcome === "refused") {
       writePendingInput(null);
-      if (body.state === "accepted") byId("text").value = "";
+      if (body.outcome === "accepted" || body.outcome === "replayed") byId("text").value = "";
     }
     await loadSession(selected);
     await loadList();
@@ -320,6 +371,7 @@ async function sendInput(event) {
 (async function init() {
   byId("create").addEventListener("click", createSession);
   byId("refresh").addEventListener("click", loadList);
+  byId("health-check").addEventListener("click", loadHealth);
   byId("send-form").addEventListener("submit", sendInput);
   const pendingCreate = localStorage.getItem(KEYS.pendingCreate);
   if (pendingCreate) byId("create-state").textContent = "Unresolved creation operation " + pendingCreate + " is retained. Press Create session to reconcile the same identity.";
@@ -328,6 +380,7 @@ async function sendInput(event) {
     byId("text").value = pending.content_text;
     byId("send-state").textContent = "Unsent input operation " + pending.operation_id + " for session " + pending.session_id + " is retained.";
   }
+  await loadHealth();
   await loadList();
   if (selected) await loadSession(selected);
 })();

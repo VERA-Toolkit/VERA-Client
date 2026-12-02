@@ -6,11 +6,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
@@ -30,19 +33,128 @@ import (
 const (
 	hostContractVersion  = "agent-session-input-v1"
 	hostKindSessionInput = "session-input"
+
+	// agentInstanceHeader carries the instance id fixed at the startup
+	// handshake. The Agent rejects a request without it or with another id.
+	agentInstanceHeader = "X-VERA-Agent-Instance"
 )
 
-// hostLoopbackHost is the only host this client talks to. The development host
-// is loopback-only, unauthenticated and unisolated.
+// hostLoopbackHost is the only host this client talks to. The Agent development
+// host is loopback-only and development-only.
 const hostLoopbackHost = "127.0.0.1"
 
-// hostRequestTimeout bounds one HTTP exchange. It is a single attempt bound,
-// not a retry budget: a timeout ends the attempt and leaves the outcome
-// unknown.
-const hostRequestTimeout = 30 * time.Second
+const (
+	// hostRequestTimeout bounds one HTTP exchange. It is a single attempt bound,
+	// not a retry budget: a timeout ends the attempt and leaves the outcome
+	// unknown.
+	hostRequestTimeout = 30 * time.Second
+
+	// healthRequestTimeout bounds the startup handshake and one health probe.
+	// A slow Agent must not make the local page wait like a business request.
+	healthRequestTimeout = 3 * time.Second
+)
 
 // maxResponseBytes bounds one response body read.
 const maxResponseBytes = 1 << 20
+
+// ErrAgentInstanceUnpinned means no Agent instance id has been fixed yet, so no
+// business request may be sent. The local host turns it into a fail-closed
+// 502 and never retries the request.
+var ErrAgentInstanceUnpinned = errors.New("client sender: no Agent instance id has been fixed")
+
+// ErrAgentUnreachable is the category returned for a transport failure. The
+// original network error is logged, not returned or stored: an association's
+// last_error keeps only this category.
+var ErrAgentUnreachable = errors.New("client sender: agent unreachable")
+
+// ErrAgentResponseUnreadable is the category returned when the exchange
+// happened but the answer could not be read. The original error is logged, not
+// stored.
+var ErrAgentResponseUnreadable = errors.New("client sender: agent response unreadable")
+
+// Refusal is the Agent's closed refusal body. Code is one of invalid,
+// unsupported, denied, conflict or unavailable; Reason is the more specific
+// label from the same contract.
+type Refusal struct {
+	Code   string `json:"code"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// Label renders the refusal as "<code>/<reason>", or just the code.
+func (r *Refusal) Label() string {
+	if r == nil {
+		return ""
+	}
+	if r.Reason == "" {
+		return r.Code
+	}
+	return r.Code + "/" + r.Reason
+}
+
+// AgentInstanceMismatch reports whether the Agent refused a request because the
+// instance id did not match the one it is running. The local host maps that to
+// 502 refused/unavailable with reason agent_instance_changed.
+func AgentInstanceMismatch(r *Refusal) bool {
+	return r != nil && r.Code == "denied" && r.Reason == "instance_mismatch"
+}
+
+// GapInfo is the Agent's gap branch. ObservedAt and Source are present on a
+// lookup gap and absent on a single-session gap.
+type GapInfo struct {
+	Reason     string `json:"reason"`
+	Scope      string `json:"scope"`
+	ObservedAt string `json:"observed_at,omitempty"`
+	Source     string `json:"source,omitempty"`
+}
+
+// AgentHealth is one GET /health answer of the Agent development host.
+type AgentHealth struct {
+	Status          string `json:"status"`
+	InstanceID      string `json:"instance_id"`
+	SchemaVersion   int    `json:"schema_version"`
+	ContractVersion string `json:"contract_version"`
+	ModelCalls      int64  `json:"model_calls"`
+	ToolCalls       int64  `json:"tool_calls"`
+}
+
+// Health calls the Agent once. It is the startup handshake and the live probe
+// behind the local /api/health. It carries no instance header and never changes
+// the fixed instance id itself.
+func (c *HostClient) Health(ctx context.Context) (AgentHealth, error) {
+	status, raw, err := c.do(ctx, http.MethodGet, c.endpoint("/health", nil), nil, false)
+	if err != nil {
+		return AgentHealth{}, err
+	}
+	if status != http.StatusOK {
+		return AgentHealth{}, fmt.Errorf("client sender: GET /health: status %d", status)
+	}
+	var h AgentHealth
+	if err := json.Unmarshal(raw, &h); err != nil {
+		return AgentHealth{}, fmt.Errorf("client sender: decode /health: %w", err)
+	}
+	if h.InstanceID == "" {
+		return AgentHealth{}, errors.New("client sender: /health did not name an instance id")
+	}
+	return h, nil
+}
+
+// PinAgentInstance fixes the instance id the startup handshake returned. Every
+// later business request carries it. Re-pinning is possible only through this
+// method, which the local host calls from the startup handshake or a health
+// probe that found no id yet; a business request never changes it.
+func (c *HostClient) PinAgentInstance(id string) {
+	c.mu.Lock()
+	c.instanceID = id
+	c.mu.Unlock()
+}
+
+// AgentInstance returns the fixed instance id, or the empty string before the
+// handshake succeeded.
+func (c *HostClient) AgentInstance() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.instanceID
+}
 
 // AdmitKind classifies one admission attempt by what this client can prove.
 type AdmitKind uint8
@@ -71,12 +183,14 @@ type AdmitRequest struct {
 
 // AdmitResult is the classified outcome of one admission attempt. Exactly one
 // branch is used: Receipt for AdmitAccepted, Refusal for AdmitRefused, and
-// Detail otherwise.
+// Stage or Detail otherwise.
 type AdmitResult struct {
-	Kind    AdmitKind
-	Receipt json.RawMessage
-	Refusal string
-	Detail  string
+	Kind         AdmitKind
+	Receipt      json.RawMessage
+	Replayed     bool
+	Refusal      *Refusal
+	UnknownStage string
+	Detail       string
 }
 
 // LookupKind classifies one identity lookup.
@@ -95,20 +209,22 @@ const (
 )
 
 // LookupResult is the classified outcome of one lookup. Exactly one branch is
-// used: Receipt for LookupFound, Gap or Refusal for their kinds, and Detail
-// otherwise.
+// used: Finding (and Receipt) for LookupFound, Gap for LookupGap, Refusal for
+// LookupRefused, and Stage or Detail otherwise.
 type LookupResult struct {
-	Kind    LookupKind
-	Receipt json.RawMessage
-	Gap     string
-	Refusal string
-	Detail  string
+	Kind         LookupKind
+	Receipt      json.RawMessage
+	Finding      json.RawMessage
+	Gap          *GapInfo
+	Refusal      *Refusal
+	UnknownStage string
+	Detail       string
 }
 
 // HostClient is the thin HTTP client for the development host. It speaks the
-// two routes this step needs, POST /sessions/{id}/inputs and GET /lookup, from
-// the host's frozen five-route set; it adds no other route, no connection pool,
-// no retry framework and no credentials.
+// host's five-route set, POST /sessions, GET /sessions, GET /sessions/{id},
+// POST /sessions/{id}/inputs and GET /lookup, plus GET /health for the
+// handshake. It adds no connection pool, no retry framework and no credentials.
 //
 // It uses the standard library's default transport and adds no retry loop of
 // its own, so one call issues at most one HTTP request that this package
@@ -118,6 +234,9 @@ type LookupResult struct {
 type HostClient struct {
 	base *url.URL
 	http *http.Client
+
+	mu         sync.RWMutex
+	instanceID string
 }
 
 // NewHostClient validates baseURL and returns a client for it. Only a plain
@@ -168,11 +287,17 @@ func (c *HostClient) Admit(ctx context.Context, req AdmitRequest) (AdmitResult, 
 		return AdmitResult{}, fmt.Errorf("client sender: encode admission: %w", err)
 	}
 	u := c.endpoint("/sessions/"+req.SessionID+"/inputs", nil)
-	status, raw, err := c.do(ctx, http.MethodPost, u, body)
+	status, raw, err := c.do(ctx, http.MethodPost, u, body, true)
 	if err != nil {
 		return AdmitResult{}, err
 	}
-	return classifyAdmit(status, raw), nil
+	result := classifyAdmit(status, raw)
+	if result.Kind == AdmitAccepted && !receiptMatches(result.Receipt, hostKindSessionInput, req.OperationID) {
+		// A receipt for another identity never turns this request into an
+		// acceptance; it stays an honest unknown.
+		return AdmitResult{Kind: AdmitIndeterminate, UnknownStage: "commit", Detail: "receipt_identity_mismatch"}, nil
+	}
+	return result, nil
 }
 
 // Lookup asks the host what happened to one operation identity. The identity is
@@ -183,11 +308,15 @@ func (c *HostClient) Lookup(ctx context.Context, operationID string) (LookupResu
 		"kind":    {hostKindSessionInput},
 		"id":      {operationID},
 	})
-	status, raw, err := c.do(ctx, http.MethodGet, u, nil)
+	status, raw, err := c.do(ctx, http.MethodGet, u, nil, true)
 	if err != nil {
 		return LookupResult{}, err
 	}
-	return classifyLookup(status, raw), nil
+	result := classifyLookup(status, raw)
+	if result.Kind == LookupFound && !receiptMatches(result.Receipt, hostKindSessionInput, operationID) {
+		return LookupResult{Kind: LookupIndeterminate, Detail: "receipt_identity_mismatch"}, nil
+	}
+	return result, nil
 }
 
 // validatePathSegment rejects a value that could change the request target
@@ -212,29 +341,46 @@ func (c *HostClient) endpoint(route string, query url.Values) *url.URL {
 	return c.base.ResolveReference(target)
 }
 
-// do performs exactly one exchange and reads a bounded body.
-func (c *HostClient) do(ctx context.Context, method string, u *url.URL, body []byte) (int, []byte, error) {
+// do performs exactly one exchange and reads a bounded body. A business request
+// carries the fixed instance id; without one it is not sent at all.
+func (c *HostClient) do(ctx context.Context, method string, u *url.URL, body []byte, withInstance bool) (int, []byte, error) {
+	var instance string
+	if withInstance {
+		instance = c.AgentInstance()
+		if instance == "" {
+			return 0, nil, ErrAgentInstanceUnpinned
+		}
+	}
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), reader)
 	if err != nil {
-		return 0, nil, fmt.Errorf("client sender: build %s %s: %w", method, u.Path, err)
+		log.Printf("client sender: build %s %s failed: %v", method, u.Path, err)
+		return 0, nil, errors.New("client sender: request build failed")
 	}
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	if withInstance {
+		req.Header.Set(agentInstanceHeader, instance)
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return 0, nil, fmt.Errorf("client sender: %s %s: %w", method, u.Path, err)
+		// The original error can carry the loopback URL and the network error,
+		// but it is diagnostic text: it goes to the log only, never into a stored
+		// association or a response.
+		log.Printf("client sender: %s %s transport failure: %v", method, u.Path, err)
+		return 0, nil, ErrAgentUnreachable
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		return resp.StatusCode, nil, fmt.Errorf("client sender: read %s %s response: %w", method, u.Path, err)
+		log.Printf("client sender: read %s %s response failed: %v", method, u.Path, err)
+		return resp.StatusCode, nil, ErrAgentResponseUnreadable
 	}
 	return resp.StatusCode, raw, nil
 }
@@ -244,135 +390,195 @@ func (c *HostClient) do(ctx context.Context, method string, u *url.URL, body []b
 // written. It is never proof that the input was not admitted.
 const statusClientClosedRequest = 499
 
-// conflictReasons is the closed set that makes a 409 a refusal of this
-// attempt. A 409 is not blanket-refused: it can also mean that an admission
-// record already exists for this identity, and that record is what a
-// reconciliation should return rather than something to overwrite with a
-// failure.
-var conflictReasons = map[string]bool{
-	"conflict":          true, // development host refusal reason
-	"binding_conflict":  true, // managed-call wire code
-	"position_conflict": true, // managed-call wire code
+// wireEnvelope covers the discriminator and every branch field of one Agent
+// answer. Exactly one branch is read per outcome.
+type wireEnvelope struct {
+	Outcome    string          `json:"outcome"`
+	Receipt    json.RawMessage `json:"receipt"`
+	Refusal    *Refusal        `json:"refusal"`
+	Unknown    *wireUnknown    `json:"unknown"`
+	Stage      string          `json:"stage"`
+	Finding    json.RawMessage `json:"finding"`
+	Gap        *GapInfo        `json:"gap"`
+	Session    *SessionInfo    `json:"session"`
+	Sessions   []SessionInfo   `json:"sessions"`
+	HasMore    bool            `json:"has_more"`
+	NextCursor string          `json:"next_cursor"`
 }
 
-// refusalFor answers whether an answer is a definite refusal, and how to label
-// it. The decision is made by the status class, never by the wording of a body
-// alone:
+// wireUnknown is the technical-failure branch shared by the L1 routes.
+type wireUnknown struct {
+	Stage string `json:"stage"`
+}
+
+// wireFinding is the found branch of GET /lookup. The raw finding is passed
+// through by the local host; this view only extracts what the client stores.
+type wireFinding struct {
+	Receipt    json.RawMessage `json:"receipt"`
+	Session    *SessionInfo    `json:"session,omitempty"`
+	ObservedAt string          `json:"observed_at,omitempty"`
+	Coverage   []string        `json:"coverage,omitempty"`
+	Source     string          `json:"source,omitempty"`
+}
+
+// statusCode labels a 4xx answer by its status class when the body does not
+// name a code. The status class is what makes it a refusal.
+func statusCode(status int) string {
+	switch status {
+	case http.StatusBadRequest:
+		return "invalid"
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return "denied"
+	case http.StatusConflict:
+		return "conflict"
+	case http.StatusUnprocessableEntity:
+		return "unsupported"
+	case http.StatusTooManyRequests:
+		return "capacity_denied"
+	default:
+		return fmt.Sprintf("status_%d", status)
+	}
+}
+
+// statusCategory is the only description of a non-domain technical answer that
+// may be stored or returned: the status class, never the upstream body.
+func statusCategory(status int) string {
+	return fmt.Sprintf("status_%d", status)
+}
+
+// receiptIdentity is the identity block of a contract receipt. Only the
+// operation id and kind are used to bind a receipt to the request that
+// produced it; scope and version remain the Agent's to state.
+type receiptIdentity struct {
+	Operation struct {
+		Version string `json:"version"`
+		Scope   string `json:"scope"`
+		Kind    string `json:"kind"`
+		ID      string `json:"id"`
+	} `json:"operation"`
+}
+
+// receiptMatches reports whether a receipt names the expected operation kind and
+// id. A receipt for another identity is not accepted as this request's fact.
+func receiptMatches(raw json.RawMessage, kind, id string) bool {
+	var rec receiptIdentity
+	if len(raw) == 0 || json.Unmarshal(raw, &rec) != nil {
+		return false
+	}
+	return rec.Operation.Kind == kind && rec.Operation.ID == id
+}
+
+// classifyRefusal answers whether an answer is a definite refusal, and its
+// closed code/reason. The decision is made by the status class, never by the
+// wording of a body alone:
 //
 //   - a 4xx answer is a definite refusal, except 408 and 499. The peer rejected
 //     the request itself and processed nothing: 400 malformed, missing or
-//     invalid (for example `invalid_request` + `missing_identity`), 401/403 not
-//     permitted, 422 unsupported. A body word cannot make such a 4xx any less
-//     final, and an unreadable body is still a refusal, so a rejected request is
-//     recorded as failed instead of waiting for a receipt that cannot exist.
-//   - 408 Request Timeout and the non-standard 499 are the two 4xx answers that
-//     are not proof of non-admission: the peer can send them after it has
-//     received the request (the read timed out, or the client or an intermediary
-//     closed the exchange before the answer was written). The input may already
-//     have been admitted, so they stay unknown and are reconciled by identity.
-//   - a 409 conflict is the other 4xx that needs its closed reason: when the
-//     body names one, this attempt was not admitted and it is a refusal;
-//     otherwise an admission record may already exist for the identity and must
-//     be reconciled.
-//   - a 429 is always a definite refusal: the status is reserved for
-//     capacity_denied and resource_denied, so it is final even without a body.
-//   - a 5xx answer is never proof of non-admission: 503 recording or
-//     verification unavailable, 504 operation timeout and an indeterminate
-//     commit all leave the input possibly admitted, so it stays unknown and is
-//     reconciled by identity.
-//   - a 2xx is handled by the caller, and anything else is indeterminate.
-//
-// A word such as "unavailable" therefore never decides on its own: the same
-// word can describe a missing dependency in a 5xx answer, which must stay
-// reconcilable.
-func refusalFor(status int, failure errorBody) (string, bool) {
+//     invalid, 401/403 not permitted, 409 same identity with a different
+//     content/target/premise, 422 unsupported. An unreadable body is still a
+//     refusal.
+//   - 408 Request Timeout and 499 are not proof of non-admission: the peer can
+//     send them after it has received the request, so they stay unknown.
+//   - a 429 is a definite capacity/resource refusal even without a body.
+//   - a 5xx answer is never proof of non-admission.
+func classifyRefusal(status int, env wireEnvelope) (*Refusal, bool) {
 	if status < http.StatusBadRequest || status >= http.StatusInternalServerError {
-		return "", false
+		return nil, false
 	}
 	switch status {
 	case http.StatusRequestTimeout, statusClientClosedRequest:
-		// The answer arrived after the exchange stopped being conclusive, so it
-		// says nothing about whether the input was admitted.
-		return "", false
-	case http.StatusConflict:
-		if !conflictReasons[failure.Reason] && !conflictReasons[failure.Error] {
-			return "", false
-		}
-	case http.StatusTooManyRequests:
-		// Reserved for capacity/resource denial: refuse even without a body.
+		return nil, false
 	}
-	return oneLine(refusalLabel(status, failure)), true
+	if status == http.StatusTooManyRequests {
+		ref := &Refusal{Code: "capacity_denied"}
+		if env.Refusal != nil {
+			if env.Refusal.Code != "" {
+				ref.Code = oneLine(env.Refusal.Code)
+			}
+			ref.Reason = oneLine(env.Refusal.Reason)
+		}
+		return ref, true
+	}
+	if env.Outcome == "refused" && env.Refusal != nil {
+		code := env.Refusal.Code
+		if code == "" {
+			code = statusCode(status)
+		}
+		return &Refusal{Code: oneLine(code), Reason: oneLine(env.Refusal.Reason)}, true
+	}
+	return &Refusal{Code: statusCode(status)}, true
 }
 
-// refusalLabel renders "<code>/<reason>" from the fields the body actually sets,
-// always as one bounded line. It only labels a refusal; the status class decides
-// that it is one. A 429 without a usable body is labelled by the closed meaning
-// its status carries.
-func refusalLabel(status int, failure errorBody) string {
-	code, reason := oneLine(failure.Error), oneLine(failure.Reason)
-	if code == "" && status == http.StatusTooManyRequests {
-		code = "capacity_denied"
+// unknownStage names the technical stage an Agent answer reports. The contract
+// carries it at the top level; a nested unknown.stage is still read as a
+// fallback for an older L1 answer, and a bare 503 defaults to storage.
+func unknownStage(status int, env wireEnvelope) string {
+	if env.Stage != "" {
+		return env.Stage
 	}
-	switch {
-	case code != "" && reason != "":
-		return code + "/" + reason
-	case code != "":
-		return code
-	case reason != "":
-		return reason
-	default:
-		return fmt.Sprintf("status %d", status)
+	if env.Unknown != nil && env.Unknown.Stage != "" {
+		return env.Unknown.Stage
 	}
+	if status == http.StatusServiceUnavailable {
+		return "storage"
+	}
+	return "commit"
 }
 
 // classifyAdmit maps one answer to a definite acceptance, a definite refusal or
-// an indeterminate outcome, by the status rule documented on refusalFor.
-// Anything this client cannot prove is indeterminate, never a silent success and
-// never a silent failure.
+// an indeterminate outcome. Anything this client cannot prove is indeterminate,
+// never a silent success and never a silent failure.
 func classifyAdmit(status int, raw []byte) AdmitResult {
+	var env wireEnvelope
+	_ = json.Unmarshal(raw, &env) // best effort: the discriminator and status class decide
 	if status >= 200 && status < 300 {
-		var ok admitInputResponse
-		if json.Unmarshal(raw, &ok) == nil && ok.Accepted && len(ok.Receipt) > 0 {
-			return AdmitResult{Kind: AdmitAccepted, Receipt: ok.Receipt}
+		if (env.Outcome == "accepted" || env.Outcome == "replayed") && len(env.Receipt) > 0 {
+			return AdmitResult{Kind: AdmitAccepted, Receipt: env.Receipt, Replayed: env.Outcome == "replayed"}
 		}
 		return AdmitResult{
-			Kind:   AdmitIndeterminate,
-			Detail: fmt.Sprintf("status %d without an acceptance receipt", status),
+			Kind:         AdmitIndeterminate,
+			UnknownStage: unknownStage(status, env),
+			Detail:       "missing_receipt",
 		}
 	}
-	var failure errorBody
-	_ = json.Unmarshal(raw, &failure) // best effort: the body labels a refusal, the status decides it
-	if label, refused := refusalFor(status, failure); refused {
-		return AdmitResult{Kind: AdmitRefused, Refusal: label}
+	if ref, refused := classifyRefusal(status, env); refused {
+		return AdmitResult{Kind: AdmitRefused, Refusal: ref}
 	}
 	return AdmitResult{
-		Kind:   AdmitIndeterminate,
-		Detail: fmt.Sprintf("status %d: %s", status, oneLine(string(raw))),
+		Kind:         AdmitIndeterminate,
+		UnknownStage: unknownStage(status, env),
+		Detail:       statusCategory(status),
 	}
 }
 
 // classifyLookup maps one answer to a receipt, a gap, a refusal or an
 // indeterminate result.
 func classifyLookup(status int, raw []byte) LookupResult {
-	var resp lookupResponse
-	if json.Unmarshal(raw, &resp) == nil {
-		if resp.Found {
-			if len(resp.Receipt) > 0 {
-				return LookupResult{Kind: LookupFound, Receipt: resp.Receipt}
+	var env wireEnvelope
+	_ = json.Unmarshal(raw, &env)
+	if status >= 200 && status < 300 {
+		switch env.Outcome {
+		case "found":
+			var finding wireFinding
+			if json.Unmarshal(env.Finding, &finding) == nil && len(finding.Receipt) > 0 {
+				return LookupResult{Kind: LookupFound, Receipt: finding.Receipt, Finding: env.Finding}
 			}
-			return LookupResult{Kind: LookupIndeterminate, Detail: "found without an admission receipt"}
+			return LookupResult{Kind: LookupIndeterminate, Detail: "found_without_receipt"}
+		case "gap":
+			if env.Gap != nil {
+				return LookupResult{Kind: LookupGap, Gap: env.Gap}
+			}
+			return LookupResult{Kind: LookupIndeterminate, Detail: "gap_without_reason"}
 		}
-		if resp.Gap != nil {
-			return LookupResult{Kind: LookupGap, Gap: oneLine(resp.Gap.Reason + "/" + resp.Gap.Scope)}
-		}
+		return LookupResult{Kind: LookupIndeterminate, Detail: "missing_lookup_branch"}
 	}
-	failure := errorBody{Error: resp.Error, Reason: resp.Reason}
-	if label, refused := refusalFor(status, failure); refused {
-		return LookupResult{Kind: LookupRefused, Refusal: label}
+	if ref, refused := classifyRefusal(status, env); refused {
+		return LookupResult{Kind: LookupRefused, Refusal: ref}
 	}
 	return LookupResult{
-		Kind:   LookupIndeterminate,
-		Detail: fmt.Sprintf("status %d: %s", status, oneLine(string(raw))),
+		Kind:         LookupIndeterminate,
+		UnknownStage: unknownStage(status, env),
+		Detail:       statusCategory(status),
 	}
 }
 
@@ -384,35 +590,4 @@ type admitInputBody struct {
 	OperationID     string `json:"operation_id"`
 	PremiseBasis    string `json:"premise_basis"`
 	ContentText     string `json:"content_text"`
-}
-
-// admitInputResponse is the accepted branch of the admission answer. Receipt is
-// kept verbatim instead of being restated as a client-side struct.
-type admitInputResponse struct {
-	Accepted bool            `json:"accepted"`
-	Receipt  json.RawMessage `json:"receipt"`
-}
-
-// lookupResponse covers the found, gap and refusal branches of GET /lookup.
-type lookupResponse struct {
-	Found   bool            `json:"found"`
-	Receipt json.RawMessage `json:"receipt"`
-	Gap     *gapBody        `json:"gap"`
-	Error   string          `json:"error"`
-	Reason  string          `json:"reason"`
-}
-
-// gapBody is the host's gap reason and the part of the receipt it affects.
-type gapBody struct {
-	Reason string `json:"reason"`
-	Scope  string `json:"scope"`
-}
-
-// errorBody is the host's error shape. Outcome and Stage are read only to keep
-// the mapping honest: a body without a domain reason stays indeterminate.
-type errorBody struct {
-	Error   string `json:"error"`
-	Reason  string `json:"reason"`
-	Outcome string `json:"outcome"`
-	Stage   string `json:"stage"`
 }

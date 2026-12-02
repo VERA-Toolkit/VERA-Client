@@ -65,6 +65,10 @@ type sessionHost struct {
 	lookupBody       string
 }
 
+func sessionFoundFor(op, sessionID string) string {
+	return `{"outcome":"found","kind":"session-create","finding":{"receipt":{"operation":{"version":"agent-session-input-v1","scope":"dev:local","kind":"session-create","id":"` + op + `"},"session":{"session_id":"` + sessionID + `","title":"Session 99999999","created_at":"t"}},"session":{"session_id":"` + sessionID + `","title":"Session 99999999","created_at":"t"},"observed_at":"t","coverage":["record"],"source":"agent-postgres"}}`
+}
+
 func (h *sessionHost) start(t *testing.T) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -80,13 +84,23 @@ func (h *sessionHost) start(t *testing.T) *httptest.Server {
 			}
 			_ = json.Unmarshal(raw, &body)
 			h.createOp = body.OperationID
-			w.WriteHeader(h.createStatus)
-			_, _ = w.Write([]byte(h.createBody))
+			status, responseBody := h.createStatus, h.createBody
+			if status == 0 {
+				status = http.StatusCreated
+				responseBody = `{"outcome":"created","receipt":` + sessionCreateReceiptJSON(body.OperationID) + `}`
+			}
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(responseBody))
 		case r.Method == http.MethodGet && r.URL.Path == "/lookup":
 			h.lookups++
 			h.lookupOp = r.URL.Query().Get("id")
-			w.WriteHeader(h.lookupStatus)
-			_, _ = w.Write([]byte(h.lookupBody))
+			status, responseBody := h.lookupStatus, h.lookupBody
+			if status == 0 {
+				status = http.StatusOK
+				responseBody = `{"outcome":"gap","kind":"session-create","gap":{"reason":"unknown","scope":"record"}}`
+			}
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(responseBody))
 		default:
 			http.NotFound(w, r)
 		}
@@ -109,6 +123,7 @@ func newSessionLifecycle(t *testing.T, h *sessionHost) (*SessionLifecycle, *memK
 	if err != nil {
 		t.Fatalf("NewHostClient: %v", err)
 	}
+	host.PinAgentInstance(testAgentInstance)
 	return NewSessionLifecycle(h.kv, host), h.kv
 }
 
@@ -117,7 +132,7 @@ func newSessionLifecycle(t *testing.T, h *sessionHost) (*SessionLifecycle, *memK
 // identity is replayed without a second request, and that the session index is
 // written.
 func TestSessionLifecycleStoresBeforeSendAndReplays(t *testing.T) {
-	h := &sessionHost{createStatus: http.StatusCreated, createBody: `{"session_id":"s-1","created_at":"t"}`}
+	h := &sessionHost{createStatus: http.StatusCreated, createBody: `{"outcome":"created","receipt":` + sessionCreateReceiptJSON("op-1") + `}`}
 	life, kv := newSessionLifecycle(t, h)
 
 	rec, err := life.Create(context.Background(), "op-1")
@@ -151,9 +166,9 @@ func TestSessionLifecycleStoresBeforeSendAndReplays(t *testing.T) {
 func TestSessionLifecycleUnknownReconcilesBySameIdentity(t *testing.T) {
 	h := &sessionHost{
 		createStatus: http.StatusServiceUnavailable,
-		createBody:   `{"error":"indeterminate","outcome":"indeterminate"}`,
+		createBody:   `{"outcome":"unknown","stage":"commit"}`,
 		lookupStatus: http.StatusOK,
-		lookupBody:   `{"found":true,"session":{"session_id":"s-9","created_at":"t"}}`,
+		lookupBody:   sessionFoundFor("op-1", "s-9"),
 	}
 	life, _ := newSessionLifecycle(t, h)
 
@@ -177,9 +192,9 @@ func TestSessionLifecycleUnknownReconcilesBySameIdentity(t *testing.T) {
 func TestSessionLifecycleGapStaysUnknown(t *testing.T) {
 	h := &sessionHost{
 		createStatus: http.StatusServiceUnavailable,
-		createBody:   `{"error":"indeterminate"}`,
-		lookupStatus: http.StatusNotFound,
-		lookupBody:   `{"found":false,"gap":{"reason":"unknown","scope":"record"}}`,
+		createBody:   `{"outcome":"unknown","stage":"commit"}`,
+		lookupStatus: http.StatusOK,
+		lookupBody:   `{"outcome":"gap","kind":"session-create","gap":{"reason":"unknown","scope":"record"}}`,
 	}
 	life, kv := newSessionLifecycle(t, h)
 
@@ -208,7 +223,7 @@ func TestSessionLifecycleGapStaysUnknown(t *testing.T) {
 func TestSessionLifecycleRefusedIsFinal(t *testing.T) {
 	h := &sessionHost{
 		createStatus: http.StatusBadRequest,
-		createBody:   `{"error":"invalid_request","reason":"invalid"}`,
+		createBody:   `{"outcome":"refused","refusal":{"code":"invalid","reason":"invalid_identity"}}`,
 	}
 	life, _ := newSessionLifecycle(t, h)
 
@@ -230,7 +245,7 @@ func TestSessionLifecycleRefusedIsFinal(t *testing.T) {
 // TestSessionLifecycleCorruptRecordDoesNotSend checks that an unreadable
 // creation record proves zero sends.
 func TestSessionLifecycleCorruptRecordDoesNotSend(t *testing.T) {
-	h := &sessionHost{createStatus: http.StatusCreated, createBody: `{"session_id":"s-1","created_at":"t"}`}
+	h := &sessionHost{createStatus: http.StatusCreated, createBody: `{"outcome":"created","receipt":` + sessionCreateReceiptJSON("op-1") + `}`}
 	life, kv := newSessionLifecycle(t, h)
 	if err := kv.Put(creationKey("op-1"), []byte("not json")); err != nil {
 		t.Fatalf("seed: %v", err)
@@ -385,13 +400,14 @@ func (k *failIndexKV) Put(key string, value []byte) error {
 func TestSessionLifecycleIndexWriteFailureSendsNothing(t *testing.T) {
 	base := newMemKV()
 	kv := &failIndexKV{memKV: base}
-	h := &sessionHost{createStatus: http.StatusCreated, createBody: `{"session_id":"s-1","created_at":"t"}`}
+	h := &sessionHost{createStatus: http.StatusCreated, createBody: `{"outcome":"created","receipt":` + sessionCreateReceiptJSON("op-1") + `}`}
 	h.kv = base
 	srv := h.start(t)
 	host, err := NewHostClient(srv.URL)
 	if err != nil {
 		t.Fatalf("NewHostClient: %v", err)
 	}
+	host.PinAgentInstance(testAgentInstance)
 	life := NewSessionLifecycle(kv, host)
 
 	rec, err := life.Create(context.Background(), "op-1")
@@ -412,7 +428,7 @@ func TestSessionLifecycleIndexWriteFailureSendsNothing(t *testing.T) {
 // TestSessionLifecycleIndexFullRefusesBeforeSend checks the bound: a full index
 // refuses a new creation before its record or any request exists.
 func TestSessionLifecycleIndexFullRefusesBeforeSend(t *testing.T) {
-	h := &sessionHost{createStatus: http.StatusCreated, createBody: `{"session_id":"s-1","created_at":"t"}`}
+	h := &sessionHost{createStatus: http.StatusCreated, createBody: `{"outcome":"created","receipt":` + sessionCreateReceiptJSON("op-1") + `}`}
 	life, kv := newSessionLifecycle(t, h)
 	j := NewSessionJournal(kv)
 	for i := 0; i < maxUnresolvedCreations; i++ {
@@ -450,11 +466,11 @@ func TestSessionLifecycleConcurrentCreatesKeepBothIndexEntries(t *testing.T) {
 			mu.Lock()
 			creates++
 			mu.Unlock()
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte(`{"error":"indeterminate"}`))
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"outcome":"unknown","stage":"commit"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/lookup":
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte(`{"found":false,"gap":{"reason":"unknown","scope":"record"}}`))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"outcome":"gap","kind":"session-create","gap":{"reason":"unknown","scope":"record"}}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -464,6 +480,7 @@ func TestSessionLifecycleConcurrentCreatesKeepBothIndexEntries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewHostClient: %v", err)
 	}
+	host.PinAgentInstance(testAgentInstance)
 	life := NewSessionLifecycle(kv, host)
 
 	var wg sync.WaitGroup
@@ -504,9 +521,9 @@ func TestSessionLifecycleConcurrentCreatesKeepBothIndexEntries(t *testing.T) {
 func TestSessionLifecycleReconcileOnlyLooksUp(t *testing.T) {
 	h := &sessionHost{
 		createStatus: http.StatusServiceUnavailable,
-		createBody:   `{"error":"indeterminate"}`,
-		lookupStatus: http.StatusNotFound,
-		lookupBody:   `{"found":false,"gap":{"reason":"unknown","scope":"record"}}`,
+		createBody:   `{"outcome":"unknown","stage":"commit"}`,
+		lookupStatus: http.StatusOK,
+		lookupBody:   `{"outcome":"gap","kind":"session-create","gap":{"reason":"unknown","scope":"record"}}`,
 	}
 	life, kv := newSessionLifecycle(t, h)
 	if rec, err := life.Create(context.Background(), "op-1"); err != nil || rec.State != StateUnknown {
@@ -515,12 +532,12 @@ func TestSessionLifecycleReconcileOnlyLooksUp(t *testing.T) {
 
 	h.mu.Lock()
 	h.lookupStatus = http.StatusOK
-	h.lookupBody = `{"found":true,"session":{"session_id":"s-9","created_at":"t"}}`
+	h.lookupBody = sessionFoundFor("op-1", "s-9")
 	h.mu.Unlock()
 
-	rec, err := life.Reconcile(context.Background(), "op-1")
+	rec, err := life.Create(context.Background(), "op-1")
 	if err != nil {
-		t.Fatalf("Reconcile: %v", err)
+		t.Fatalf("recovery Create: %v", err)
 	}
 	if rec.State != StateAccepted || rec.SessionID != "s-9" {
 		t.Fatalf("reconciled record = %+v", rec)
@@ -534,34 +551,6 @@ func TestSessionLifecycleReconcileOnlyLooksUp(t *testing.T) {
 	unresolved, err := life.Unresolved()
 	if err != nil || len(unresolved) != 0 {
 		t.Fatalf("unresolved = %+v, %v", unresolved, err)
-	}
-}
-
-// TestSessionLifecyclePendingReconcileStaysPending checks that a lookup gap does
-// not turn "never sent" into "may have been sent".
-func TestSessionLifecyclePendingReconcileStaysPending(t *testing.T) {
-	h := &sessionHost{
-		lookupStatus: http.StatusNotFound,
-		lookupBody:   `{"found":false,"gap":{"reason":"unknown","scope":"record"}}`,
-	}
-	life, kv := newSessionLifecycle(t, h)
-	j := NewSessionJournal(kv)
-	if err := j.SaveCreation(CreationRecord{OperationID: "pending-1", State: StatePending}); err != nil {
-		t.Fatalf("seed: %v", err)
-	}
-	if err := j.addUnresolvedCreation("pending-1"); err != nil {
-		t.Fatalf("seed index: %v", err)
-	}
-
-	rec, err := life.Reconcile(context.Background(), "pending-1")
-	if err != nil {
-		t.Fatalf("Reconcile: %v", err)
-	}
-	if rec.State != StatePending {
-		t.Fatalf("state = %q, want pending", rec.State)
-	}
-	if creates, lookups := h.counts(); creates != 0 || lookups != 1 {
-		t.Fatalf("requests = create %d lookup %d", creates, lookups)
 	}
 }
 
@@ -584,37 +573,5 @@ func TestSessionLifecycleUnresolvedCleansTerminalEntries(t *testing.T) {
 	idx, err := j.loadCreationIndex()
 	if err != nil || len(idx.OperationIDs) != 0 {
 		t.Fatalf("index = %+v, %v", idx, err)
-	}
-}
-
-// TestSessionLifecyclePendingReconcileFindsSession checks that a pending record
-// can be reconciled to a session created by another actor: pending still proves
-// this client sent nothing, and recovery performs only the lookup.
-func TestSessionLifecyclePendingReconcileFindsSession(t *testing.T) {
-	h := &sessionHost{
-		lookupStatus: http.StatusOK,
-		lookupBody:   `{"found":true,"session":{"session_id":"s-9","created_at":"t"}}`,
-	}
-	life, kv := newSessionLifecycle(t, h)
-	j := NewSessionJournal(kv)
-	if err := j.SaveCreation(CreationRecord{OperationID: "pending-1", State: StatePending}); err != nil {
-		t.Fatalf("seed: %v", err)
-	}
-	if err := j.addUnresolvedCreation("pending-1"); err != nil {
-		t.Fatalf("seed index: %v", err)
-	}
-
-	rec, err := life.Reconcile(context.Background(), "pending-1")
-	if err != nil {
-		t.Fatalf("Reconcile: %v", err)
-	}
-	if rec.State != StateAccepted || rec.SessionID != "s-9" {
-		t.Fatalf("record = %+v", rec)
-	}
-	if creates, lookups := h.counts(); creates != 0 || lookups != 1 {
-		t.Fatalf("requests = create %d lookup %d", creates, lookups)
-	}
-	if got := kv.raw(sessionStateKey("s-9")); !strings.Contains(got, `"create_operation_id":"pending-1"`) {
-		t.Fatalf("session index = %q", got)
 	}
 }

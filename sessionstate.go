@@ -47,20 +47,28 @@ var ErrCreationNotSent = errors.New("client session: creation record not durable
 // evicted to make room.
 var ErrCreationIndexFull = errors.New("client session: unresolved creation index is full")
 
-// ErrNoCreationRecord means a recovery was asked for an operation id that has
-// no durable creation record.
-var ErrNoCreationRecord = errors.New("client session: no creation record for operation")
-
 // CreationRecord is the durable record of one independent session creation. It
 // is written before the creation request is issued, so a crash or an unclear
-// answer is reconciled by the same identity instead of creating a new one.
+// answer is reconciled by the same identity instead of creating a new one. It
+// keeps the Agent's creation receipt (which carries no content text) so a
+// replay can return the original receipt unchanged. Replayed is set on the
+// value returned for a replay and is never persisted.
 type CreationRecord struct {
-	OperationID string `json:"operation_id"`
-	State       State  `json:"state"`
-	SessionID   string `json:"session_id,omitempty"`
-	CreatedAt   string `json:"created_at,omitempty"`
-	UpdatedAt   string `json:"updated_at,omitempty"`
-	LastError   string `json:"last_error,omitempty"`
+	OperationID   string          `json:"operation_id"`
+	State         State           `json:"state"`
+	SessionID     string          `json:"session_id,omitempty"`
+	Title         string          `json:"title,omitempty"`
+	CreatedAt     string          `json:"created_at,omitempty"`
+	UpdatedAt     string          `json:"updated_at,omitempty"`
+	Receipt       json.RawMessage `json:"receipt,omitempty"`
+	LastError     string          `json:"last_error,omitempty"`
+	RefusalCode   string          `json:"refusal_code,omitempty"`
+	RefusalReason string          `json:"refusal_reason,omitempty"`
+	// UnknownStage is the technical stage of the last unknown answer
+	// (preflight, commit, storage) or empty for a transport failure. It lets the
+	// local host answer 202 commit, 503 storage or 502 agent-unreachable.
+	UnknownStage string `json:"unknown_stage,omitempty"`
+	Replayed     bool   `json:"-"`
 }
 
 // InputRecord is one session-input operation this client knows about for a
@@ -138,7 +146,7 @@ func (j *SessionJournal) SaveCreation(rec CreationRecord) error {
 	key := creationKey(rec.OperationID)
 	if current, found, err := j.LoadCreation(rec.OperationID); err != nil {
 		return err
-	} else if found && !creationStateTransitionAllowed(current.State, rec.State) {
+	} else if found && !stateTransitionAllowed(current.State, rec.State) {
 		return fmt.Errorf("client session: refusing creation transition %q -> %q for %q", current.State, rec.State, key)
 	}
 	rec.LastError = oneLine(rec.LastError)
@@ -148,18 +156,6 @@ func (j *SessionJournal) SaveCreation(rec CreationRecord) error {
 		return fmt.Errorf("client session: encode creation %q: %w", rec.OperationID, err)
 	}
 	return j.kv.Put(key, raw)
-}
-
-// creationStateTransitionAllowed is the creation record's transition rule. It
-// matches the shared state machine except that a pending record may become
-// accepted when an original-identity lookup finds a session created by another
-// actor. Pending still proves this client sent nothing, and the transition does
-// not imply a send; it only records the lookup result.
-func creationStateTransitionAllowed(from, to State) bool {
-	if from == StatePending && to == StateAccepted {
-		return true
-	}
-	return stateTransitionAllowed(from, to)
 }
 
 // LoadSession reads one session state; a missing key is not an error.
@@ -464,10 +460,6 @@ func NewSessionLifecycle(kv KVStore, host *HostClient) *SessionLifecycle {
 	return &SessionLifecycle{journal: NewSessionJournal(kv), host: host}
 }
 
-// Journal returns the underlying journal, so a host can read session state
-// without opening a second view of the store.
-func (l *SessionLifecycle) Journal() *SessionJournal { return l.journal }
-
 // Unresolved returns the creation operations the index still holds, loaded from
 // their own create:v1 records. A terminal record named by a stale index is
 // removed here; an index entry with no record is an error, never silently
@@ -507,35 +499,6 @@ func (l *SessionLifecycle) unresolvedLocked() ([]CreationRecord, error) {
 	return out, nil
 }
 
-// Reconcile recovers one unresolved creation by its original identity. It only
-// performs GET /lookup?kind=session-create: it never posts a creation request,
-// so it cannot create a second session. A pending record stays pending when the
-// lookup has no answer, because a durable pending proves nothing was sent.
-func (l *SessionLifecycle) Reconcile(ctx context.Context, operationID string) (CreationRecord, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	rec, found, err := l.journal.LoadCreation(operationID)
-	if err != nil {
-		return CreationRecord{}, err
-	}
-	if !found {
-		return CreationRecord{OperationID: operationID}, ErrNoCreationRecord
-	}
-	if rec.State == StateAccepted {
-		if err := l.journal.RecordCreation(rec.SessionID, rec.OperationID, rec.CreatedAt); err != nil {
-			return rec, fmt.Errorf("%w: session index: %w", ErrOutcomeNotRecorded, err)
-		}
-	}
-	if rec.State == StateAccepted || rec.State == StateFailed {
-		_ = l.journal.removeUnresolvedCreation(operationID)
-		return rec, nil
-	}
-	if err := l.journal.addUnresolvedCreation(operationID); err != nil {
-		return rec, err
-	}
-	return l.reconcile(ctx, rec)
-}
-
 // Create drives one creation identity. It issues at most one create request;
 // an accepted or failed record is never retried, and an ambiguous record is
 // reconciled by the host's creation-identity lookup. A non-nil error always
@@ -551,14 +514,28 @@ func (l *SessionLifecycle) Create(ctx context.Context, operationID string) (Crea
 	}
 	if found {
 		switch rec.State {
-		case StateAccepted, StateFailed:
+		case StateAccepted:
 			// Retry the session index write in case a previous call recorded the
-			// creation but could not write state:v1:<session_id>.
-			if rec.State == StateAccepted {
-				if err := l.journal.RecordCreation(rec.SessionID, rec.OperationID, rec.CreatedAt); err != nil {
-					return rec, fmt.Errorf("%w: session index: %w", ErrOutcomeNotRecorded, err)
+			// creation but could not write state:v1:<session_id>. Recover the
+			// original receipt as well when an older record did not keep one.
+			rec.Replayed = true
+			if len(rec.Receipt) == 0 {
+				if result, lookupErr := l.host.LookupSessionCreation(ctx, rec.OperationID); lookupErr == nil && result.Kind == SessionReadFound && len(result.Receipt) > 0 {
+					rec.Receipt = result.Receipt
+					if result.Session.Title != "" {
+						rec.Title = result.Session.Title
+					}
+					if err := l.journal.SaveCreation(rec); err != nil {
+						return rec, fmt.Errorf("%w: %w", ErrOutcomeNotRecorded, err)
+					}
 				}
 			}
+			if err := l.journal.RecordCreation(rec.SessionID, rec.OperationID, rec.CreatedAt); err != nil {
+				return rec, fmt.Errorf("%w: session index: %w", ErrOutcomeNotRecorded, err)
+			}
+			_ = l.journal.removeUnresolvedCreation(operationID)
+			return rec, nil
+		case StateFailed:
 			_ = l.journal.removeUnresolvedCreation(operationID)
 			return rec, nil
 		case StateSent, StateUnknown:
@@ -603,28 +580,43 @@ func (l *SessionLifecycle) Create(ctx context.Context, operationID string) (Crea
 
 	result, err := l.host.CreateSession(ctx, operationID)
 	if err != nil {
-		return l.markUnknown(ctx, rec, "create: "+err.Error())
+		return l.markUnknown(ctx, rec, "create: "+err.Error(), "")
 	}
 	switch result.Kind {
 	case CreateAccepted:
 		rec.State = StateAccepted
 		rec.SessionID = result.Session.SessionID
+		rec.Title = result.Session.Title
 		rec.CreatedAt = result.Session.CreatedAt
+		rec.Receipt = result.Receipt
 		rec.LastError = ""
+		rec.RefusalCode = ""
+		rec.RefusalReason = ""
+		rec.UnknownStage = ""
+		rec.Replayed = result.Replayed
 		return l.record(rec)
 	case CreateRefused:
 		rec.State = StateFailed
-		rec.LastError = "refused: " + result.Refusal
+		rec.Receipt = nil
+		rec.RefusalCode = oneLine(result.Refusal.Code)
+		rec.RefusalReason = oneLine(result.Refusal.Reason)
+		rec.UnknownStage = ""
+		rec.LastError = "refused: " + result.Refusal.Label()
 		return l.record(rec)
 	default:
-		return l.markUnknown(ctx, rec, "create indeterminate: "+result.Detail)
+		return l.markUnknown(ctx, rec, "create indeterminate: "+result.Detail, result.UnknownStage)
 	}
 }
 
 // markUnknown records that a session may exist, then reconciles by identity. It
-// never sends a second creation request.
-func (l *SessionLifecycle) markUnknown(ctx context.Context, rec CreationRecord, reason string) (CreationRecord, error) {
+// never sends a second creation request. stage is empty for a transport failure
+// and otherwise carries the Agent's technical stage.
+func (l *SessionLifecycle) markUnknown(ctx context.Context, rec CreationRecord, reason, stage string) (CreationRecord, error) {
 	rec.State = StateUnknown
+	rec.Receipt = nil
+	rec.RefusalCode = ""
+	rec.RefusalReason = ""
+	rec.UnknownStage = stage
 	rec.LastError = reason
 	if err := l.journal.SaveCreation(rec); err != nil {
 		return rec, fmt.Errorf("%w: %w", ErrOutcomeNotRecorded, err)
@@ -635,7 +627,6 @@ func (l *SessionLifecycle) markUnknown(ctx context.Context, rec CreationRecord, 
 // reconcile asks the host which session the original creation identity owns. A
 // found session is recorded; everything else stays unknown.
 func (l *SessionLifecycle) reconcile(ctx context.Context, rec CreationRecord) (CreationRecord, error) {
-	wasPending := rec.State == StatePending
 	result, err := l.host.LookupSessionCreation(ctx, rec.OperationID)
 	switch {
 	case err != nil:
@@ -644,22 +635,25 @@ func (l *SessionLifecycle) reconcile(ctx context.Context, rec CreationRecord) (C
 	case result.Kind == SessionReadFound:
 		rec.State = StateAccepted
 		rec.SessionID = result.Session.SessionID
+		rec.Title = result.Session.Title
 		rec.CreatedAt = result.Session.CreatedAt
+		rec.Receipt = result.Receipt
 		rec.LastError = ""
+		rec.RefusalCode = ""
+		rec.RefusalReason = ""
+		rec.UnknownStage = ""
 	case result.Kind == SessionReadGap:
 		rec.State = StateUnknown
-		rec.LastError = "lookup gap: " + result.Gap
+		rec.LastError = "lookup gap: " + result.Gap.Reason + "/" + result.Gap.Scope
 	case result.Kind == SessionReadRefused:
 		rec.State = StateUnknown
-		rec.LastError = "lookup refused: " + result.Refusal
+		rec.LastError = "lookup refused: " + result.Refusal.Label()
 	default:
 		rec.State = StateUnknown
+		if result.UnknownStage != "" {
+			rec.UnknownStage = result.UnknownStage
+		}
 		rec.LastError = "lookup indeterminate: " + result.Detail
-	}
-	if wasPending && rec.State == StateUnknown {
-		// A durable pending proves no request was issued under this identity, so
-		// a gap must not turn "never sent" into "may have been sent".
-		rec.State = StatePending
 	}
 	return l.record(rec)
 }

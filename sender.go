@@ -25,6 +25,21 @@ var (
 	ErrAssociationConflict = errors.New("client sender: operation id is bound to a different request")
 )
 
+// AssociationConflictError carries the reason a replayed identity no longer
+// matches its stored binding. It unwraps to ErrAssociationConflict, so callers
+// can test either the sentinel or the concrete reason.
+type AssociationConflictError struct {
+	// Reason is one of content_mismatch, target_mismatch or premise_mismatch.
+	Reason string
+}
+
+func (e *AssociationConflictError) Error() string {
+	return fmt.Sprintf("client sender: operation id is bound to a different request (%s)", e.Reason)
+}
+
+// Unwrap makes errors.Is(err, ErrAssociationConflict) true.
+func (e *AssociationConflictError) Unwrap() error { return ErrAssociationConflict }
+
 // KVStore is the narrow store surface the sender needs; *Store implements it.
 // Get reports ErrNotFound for an absent key, and Put returns nil only after the
 // value is durable.
@@ -82,8 +97,7 @@ func (r SendRequest) validate() error {
 // whole request, so reusing an operation id for different content is detected
 // instead of silently overwriting the binding.
 func (r SendRequest) digest() string {
-	h := sha256.New()
-	for _, field := range []string{
+	return fieldDigest([]string{
 		hostContractVersion,
 		hostKindSessionInput,
 		r.OperationID,
@@ -92,10 +106,41 @@ func (r SendRequest) digest() string {
 		r.TargetScope,
 		r.PremiseBasis,
 		r.ContentText,
-	} {
+	})
+}
+
+// contentDigest is the non-secret fingerprint of the content text. It is stored
+// so a replayed identity can say whether the content, the premise or the target
+// changed, without keeping the text itself.
+func (r SendRequest) contentDigest() string {
+	return fieldDigest([]string{"content", r.ContentText})
+}
+
+// premiseDigest is the non-secret fingerprint of the premise basis.
+func (r SendRequest) premiseDigest() string {
+	return fieldDigest([]string{"premise", r.PremiseBasis})
+}
+
+// fieldDigest hashes a length-prefixed field list, so moving characters between
+// fields cannot produce the same digest.
+func fieldDigest(fields []string) string {
+	h := sha256.New()
+	for _, field := range fields {
 		_, _ = h.Write([]byte(strconv.Itoa(len(field)) + ":" + field + "\n"))
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// conflictReason names which part of a replay differs from the stored binding,
+// using the closed refusal reasons of the contract.
+func (r SendRequest) conflictReason(rec Association) string {
+	if rec.SessionID != r.SessionID || rec.TargetAgent != r.TargetAgent || rec.TargetScope != r.TargetScope {
+		return "target_mismatch"
+	}
+	if rec.PremiseDigest != "" && rec.PremiseDigest != r.premiseDigest() {
+		return "premise_mismatch"
+	}
+	return "content_mismatch"
 }
 
 // Sender drives one association through the closed send state machine, storing
@@ -157,11 +202,15 @@ func (s *Sender) Send(ctx context.Context, req SendRequest) (Association, error)
 	}
 	if found {
 		if rec.RequestDigest != digest {
-			return rec, fmt.Errorf("%w: %q", ErrAssociationConflict, req.OperationID)
+			return rec, &AssociationConflictError{Reason: req.conflictReason(rec)}
 		}
 		switch rec.State {
-		case StateAccepted, StateFailed:
-			// A terminal outcome is never re-attempted.
+		case StateAccepted:
+			// A terminal acceptance is never re-attempted; it is replayed as it
+			// was stored, with the original receipt.
+			rec.Replayed = true
+			return rec, nil
+		case StateFailed:
 			return rec, nil
 		case StateSent, StateUnknown:
 			// The outcome is not this client's to guess: reconcile by the
@@ -181,6 +230,8 @@ func (s *Sender) Send(ctx context.Context, req SendRequest) (Association, error)
 			TargetAgent:   req.TargetAgent,
 			TargetScope:   req.TargetScope,
 			RequestDigest: digest,
+			ContentDigest: req.contentDigest(),
+			PremiseDigest: req.premiseDigest(),
 			State:         StatePending,
 			CreatedAt:     created,
 			UpdatedAt:     created,
@@ -207,30 +258,42 @@ func (s *Sender) Send(ctx context.Context, req SendRequest) (Association, error)
 		ContentText:  req.ContentText,
 	})
 	if err != nil {
-		return s.markUnknown(ctx, rec, "admit: "+err.Error())
+		return s.markUnknown(ctx, rec, "admit: "+err.Error(), "")
 	}
 	switch result.Kind {
 	case AdmitAccepted:
 		rec.State = StateAccepted
 		rec.Receipt = result.Receipt
+		rec.RefusalCode = ""
+		rec.RefusalReason = ""
+		rec.UnknownStage = ""
 		rec.LastError = ""
+		rec.Replayed = result.Replayed
 		return s.record(key, rec)
 	case AdmitRefused:
 		rec.State = StateFailed
 		rec.Receipt = nil
-		rec.LastError = "refused: " + result.Refusal
+		rec.RefusalCode = oneLine(result.Refusal.Code)
+		rec.RefusalReason = oneLine(result.Refusal.Reason)
+		rec.UnknownStage = ""
+		rec.LastError = "refused: " + result.Refusal.Label()
 		return s.record(key, rec)
 	default:
-		return s.markUnknown(ctx, rec, "admit indeterminate: "+result.Detail)
+		return s.markUnknown(ctx, rec, "admit indeterminate: "+result.Detail, result.UnknownStage)
 	}
 }
 
 // markUnknown records that the request may have been applied, then reconciles
 // it. The unknown record is stored first so that a crash during the lookup
 // leaves an honest unknown behind.
-func (s *Sender) markUnknown(ctx context.Context, rec Association, reason string) (Association, error) {
+func (s *Sender) markUnknown(ctx context.Context, rec Association, reason, stage string) (Association, error) {
 	rec.State = StateUnknown
 	rec.Receipt = nil
+	rec.RefusalCode = ""
+	rec.RefusalReason = ""
+	if stage != "" {
+		rec.UnknownStage = stage
+	}
 	rec.LastError = reason
 	rec.UpdatedAt = timestamp(time.Now())
 	if err := s.store(associationKey(rec.OperationID), rec); err != nil {
@@ -251,15 +314,21 @@ func (s *Sender) reconcile(ctx context.Context, rec Association) (Association, e
 	case result.Kind == LookupFound:
 		rec.State = StateAccepted
 		rec.Receipt = result.Receipt
+		rec.RefusalCode = ""
+		rec.RefusalReason = ""
+		rec.UnknownStage = ""
 		rec.LastError = ""
 	case result.Kind == LookupGap:
 		rec.State = StateUnknown
-		rec.LastError = "lookup gap: " + result.Gap
+		rec.LastError = "lookup gap: " + result.Gap.Reason + "/" + result.Gap.Scope
 	case result.Kind == LookupRefused:
 		rec.State = StateUnknown
-		rec.LastError = "lookup refused: " + result.Refusal
+		rec.LastError = "lookup refused: " + result.Refusal.Label()
 	default:
 		rec.State = StateUnknown
+		if result.UnknownStage != "" {
+			rec.UnknownStage = result.UnknownStage
+		}
 		rec.LastError = "lookup indeterminate: " + result.Detail
 	}
 	return s.record(associationKey(rec.OperationID), rec)
