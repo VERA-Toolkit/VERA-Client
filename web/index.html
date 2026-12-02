@@ -251,15 +251,15 @@ async function lookupCreation(operationID) {
       const finding = body.finding || {};
       const session = finding.session || (finding.receipt && finding.receipt.session);
       if (session && session.session_id) {
-        byId("unresolved-state").textContent = "Operation " + operationID + " belongs to " + session.title + " (" + session.session_id + "). This was a read-only lookup; nothing was resent and the local index is unchanged.";
         await loadList();
+        byId("unresolved-state").textContent = "Operation " + operationID + " belongs to " + session.title + " (" + session.session_id + "). This was a read-only lookup; nothing was resent and the local index is unchanged.";
         await selectSession(session.session_id);
       } else {
         byId("unresolved-state").textContent = "Operation " + operationID + " was found but the answer named no session. Nothing was resent.";
       }
     } else if (body.outcome === "gap") {
-      byId("unresolved-state").textContent = "Operation " + operationID + " has a gap: " + (body.gap ? body.gap.reason + "/" + body.gap.scope : "unknown") + ". Nothing was resent.";
       await loadList();
+      byId("unresolved-state").textContent = "Operation " + operationID + " has a gap: " + (body.gap ? body.gap.reason + "/" + body.gap.scope : "unknown") + ". Nothing was resent.";
     } else if (body.outcome === "refused") {
       byId("unresolved-state").textContent = "Lookup refused: " + refusalText(body.refusal) + ". Nothing was resent.";
     } else if (body.outcome === "unknown") {
