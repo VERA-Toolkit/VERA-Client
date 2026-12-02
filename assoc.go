@@ -97,20 +97,33 @@ func stateTransitionAllowed(from, to State) bool {
 // and digested but not sent: the development host fixes its own subject and
 // scope, and its admission body accepts neither.
 //
-// Receipt holds the host's admission receipt verbatim; this client does not
-// restate the host's receipt shape. LastError is always one bounded line
-// (oneLine), whatever branch wrote it.
+// Receipt holds the Agent's receipt verbatim. The receipt has no content text:
+// its content branch carries only the digest and the byte length, so the store
+// keeps no body. RefusalCode and RefusalReason are the closed refusal labels of
+// a definite refusal; ContentDigest and PremiseDigest are the non-secret
+// fingerprints that let a replay say which part changed. Replayed is set on the
+// value returned for a replay and is never persisted.
 type Association struct {
 	OperationID   string          `json:"operation_id"`
 	SessionID     string          `json:"session_id"`
 	TargetAgent   string          `json:"target_agent"`
 	TargetScope   string          `json:"target_scope"`
 	RequestDigest string          `json:"request_digest"`
+	ContentDigest string          `json:"content_digest,omitempty"`
+	PremiseDigest string          `json:"premise_digest,omitempty"`
 	State         State           `json:"state"`
 	CreatedAt     string          `json:"created_at"`
 	UpdatedAt     string          `json:"updated_at"`
 	Receipt       json.RawMessage `json:"receipt"`
 	LastError     string          `json:"last_error"`
+	RefusalCode   string          `json:"refusal_code,omitempty"`
+	RefusalReason string          `json:"refusal_reason,omitempty"`
+	// UnknownStage is the technical stage of the last unknown answer
+	// (preflight, commit, storage). It lets the local host answer 202 commit or
+	// 503 preflight honestly. Replayed is set on the value returned for a replay
+	// and is never persisted.
+	UnknownStage string `json:"unknown_stage,omitempty"`
+	Replayed     bool   `json:"-"`
 }
 
 // associationKey returns the store key of one operation identity.
@@ -161,6 +174,12 @@ func oneLine(s string) string {
 	}
 	return flat[:cut] + "..."
 }
+
+// OneLine flattens s into a single line bounded by maxLastErrorLength without
+// splitting a UTF-8 sequence. It is the exported form of the rule every stored
+// diagnostic line uses, so a host package can bound its own local error text
+// with the same UTF-8-safe behavior.
+func OneLine(s string) string { return oneLine(s) }
 
 // decodeAssociation parses one stored record and rejects a state outside the
 // closed set, a record that no longer names its own key, or a record missing

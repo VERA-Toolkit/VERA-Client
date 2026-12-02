@@ -3,6 +3,8 @@
 package client
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -28,6 +30,9 @@ func TestNewHostClientValidation(t *testing.T) {
 			}
 			if c.http == nil || c.http.Timeout <= 0 {
 				t.Fatalf("client has no bounded timeout")
+			}
+			if c.AgentInstance() != "" {
+				t.Fatalf("a fresh client already has an instance id")
 			}
 		})
 	}
@@ -63,93 +68,78 @@ func TestClassifyAdmit(t *testing.T) {
 		status int
 		body   string
 		want   AdmitKind
+		stage  string
 	}{
 		{
 			name:   "accepted",
 			status: http.StatusOK,
-			body:   `{"accepted":true,"receipt":` + testReceiptJSON + `}`,
+			body:   `{"outcome":"accepted","receipt":` + testReceiptJSON + `}`,
+			want:   AdmitAccepted,
+		},
+		{
+			name:   "replayed",
+			status: http.StatusOK,
+			body:   `{"outcome":"replayed","receipt":` + testReceiptJSON + `}`,
 			want:   AdmitAccepted,
 		},
 		{
 			name:   "invalid",
 			status: http.StatusBadRequest,
-			body:   `{"error":"invalid_request","reason":"invalid"}`,
+			body:   `{"outcome":"refused","refusal":{"code":"invalid","reason":"invalid_content"}}`,
 			want:   AdmitRefused,
 		},
 		{
 			name:   "denied",
 			status: http.StatusForbidden,
-			body:   `{"error":"denied","reason":"denied"}`,
+			body:   `{"outcome":"refused","refusal":{"code":"denied","reason":"access_expired"}}`,
 			want:   AdmitRefused,
 		},
 		{
 			name:   "conflict",
 			status: http.StatusConflict,
-			body:   `{"error":"conflict","reason":"conflict"}`,
+			body:   `{"outcome":"refused","refusal":{"code":"conflict","reason":"content_mismatch"}}`,
 			want:   AdmitRefused,
 		},
 		{
-			// C7: 503 says the dependency is unavailable, not that the input
-			// was refused. A receipt may exist, so this must stay unknown.
-			name:   "503 unavailable is not a definite refusal",
+			name:   "unsupported",
+			status: http.StatusUnprocessableEntity,
+			body:   `{"outcome":"refused","refusal":{"code":"unsupported","reason":"unsupported_version"}}`,
+			want:   AdmitRefused,
+		},
+		{
+			// A 503 unknown says the dependency is unavailable, not that the
+			// input was refused. A receipt may exist, so this must stay unknown.
+			name:   "503 unknown is not a refusal",
 			status: http.StatusServiceUnavailable,
-			body:   `{"error":"unavailable","reason":"unavailable"}`,
+			body:   `{"outcome":"unknown","stage":"storage"}`,
 			want:   AdmitIndeterminate,
+			stage:  "storage",
+		},
+		{
+			name:   "202 commit unknown",
+			status: http.StatusAccepted,
+			body:   `{"outcome":"unknown","stage":"commit"}`,
+			want:   AdmitIndeterminate,
+			stage:  "commit",
 		},
 		{
 			// A 4xx is final whatever its body says: the status class decides,
-			// not the word. The same word on a 503 stays unknown (case below).
-			name:   "4xx with the unavailable name",
+			// not the word.
+			name:   "4xx with an unknown body",
 			status: http.StatusBadRequest,
-			body:   `{"error":"unavailable","reason":"unavailable"}`,
+			body:   `{"outcome":"unknown","stage":"commit"}`,
 			want:   AdmitRefused,
-		},
-		{
-			name:   "503 recording unavailable",
-			status: http.StatusServiceUnavailable,
-			body:   `{"error":"recording_unavailable"}`,
-			want:   AdmitIndeterminate,
-		},
-		{
-			name:   "504 operation timeout",
-			status: http.StatusGatewayTimeout,
-			body:   `{"error":"operation_timeout"}`,
-			want:   AdmitIndeterminate,
 		},
 		{
 			name:   "429 capacity denied",
 			status: http.StatusTooManyRequests,
-			body:   `{"error":"capacity_denied","reason":"capacity"}`,
+			body:   `{"outcome":"refused","refusal":{"code":"unavailable","reason":"capacity"}}`,
 			want:   AdmitRefused,
 		},
 		{
-			name:   "429 resource denied",
-			status: http.StatusTooManyRequests,
-			body:   `{"error":"resource_denied","reason":"resource"}`,
-			want:   AdmitRefused,
-		},
-		{
-			// 429 is reserved for capacity/resource denial, so the status is a
-			// definite refusal even when the body cannot be read: a terminal
-			// denial must not leave the association in unknown forever.
 			name:   "429 without a readable body",
 			status: http.StatusTooManyRequests,
 			body:   ``,
-			want:   AdmitRefused,
-		},
-		{
-			// The development host's 400 shape: the error code and the reason are
-			// both outside any refusal vocabulary, and the status alone makes it
-			// final. It must not sit in unknown forever.
-			name:   "400 invalid_request missing_identity",
-			status: http.StatusBadRequest,
-			body:   `{"error":"invalid_request","reason":"missing_identity"}`,
-			want:   AdmitRefused,
-		},
-		{
-			name:   "400 invalid_json",
-			status: http.StatusBadRequest,
-			body:   `{"error":"invalid_request","reason":"invalid_json","message":"unexpected end of JSON input"}`,
 			want:   AdmitRefused,
 		},
 		{
@@ -163,7 +153,7 @@ func TestClassifyAdmit(t *testing.T) {
 			// so it proves nothing about admission.
 			name:   "408 request timeout",
 			status: http.StatusRequestTimeout,
-			body:   `{"error":"invalid_request","reason":"missing_identity"}`,
+			body:   `{"outcome":"refused","refusal":{"code":"invalid","reason":"invalid_json"}}`,
 			want:   AdmitIndeterminate,
 		},
 		{
@@ -175,53 +165,21 @@ func TestClassifyAdmit(t *testing.T) {
 			want:   AdmitIndeterminate,
 		},
 		{
-			name:   "409 without a conflict reason is not blanket-refused",
-			status: http.StatusConflict,
-			body:   `{"error":"something_else"}`,
-			want:   AdmitIndeterminate,
-		},
-		{
-			name:   "409 binding conflict",
-			status: http.StatusConflict,
-			body:   `{"error":"binding_conflict","reason":"binding_conflict"}`,
-			want:   AdmitRefused,
-		},
-		{
-			name:   "wire invalid envelope",
-			status: http.StatusBadRequest,
-			body:   `{"error":"invalid_envelope"}`,
-			want:   AdmitRefused,
-		},
-		{
-			// A 5xx body that happens to name a refusal is still not proof that
-			// the input was not admitted.
-			name:   "5xx with a refusal name",
+			name:   "5xx with a refusal body",
 			status: http.StatusServiceUnavailable,
-			body:   `{"error":"denied","reason":"denied"}`,
-			want:   AdmitIndeterminate,
-		},
-		{
-			name:   "indeterminate commit",
-			status: http.StatusServiceUnavailable,
-			body:   `{"error":"indeterminate","outcome":"indeterminate","stage":"commit"}`,
-			want:   AdmitIndeterminate,
-		},
-		{
-			name:   "storage unavailable without a domain reason",
-			status: http.StatusServiceUnavailable,
-			body:   `{"error":"storage_unavailable","message":"persistence is unavailable"}`,
+			body:   `{"outcome":"refused","refusal":{"code":"denied","reason":"instance_mismatch"}}`,
 			want:   AdmitIndeterminate,
 		},
 		{
 			name:   "accepted without a receipt",
 			status: http.StatusOK,
-			body:   `{"accepted":true}`,
+			body:   `{"outcome":"accepted"}`,
 			want:   AdmitIndeterminate,
 		},
 		{
-			name:   "not accepted",
+			name:   "2xx without an outcome",
 			status: http.StatusOK,
-			body:   `{"accepted":false}`,
+			body:   `{}`,
 			want:   AdmitIndeterminate,
 		},
 		{
@@ -229,14 +187,6 @@ func TestClassifyAdmit(t *testing.T) {
 			status: http.StatusBadGateway,
 			body:   `<html>gateway</html>`,
 			want:   AdmitIndeterminate,
-		},
-		{
-			// No word list gates a 4xx any more: an unrecognized reason is still
-			// a refusal, it only labels the recorded failure differently.
-			name:   "400 with an unrecognized reason",
-			status: http.StatusBadRequest,
-			body:   `{"error":"invalid_request","reason":"not-a-known-reason"}`,
-			want:   AdmitRefused,
 		},
 	}
 	for _, tc := range cases {
@@ -251,10 +201,13 @@ func TestClassifyAdmit(t *testing.T) {
 					t.Fatalf("accepted result carries no receipt")
 				}
 			case AdmitRefused:
-				if got.Refusal == "" {
-					t.Fatalf("refused result carries no refusal reason")
+				if got.Refusal == nil || got.Refusal.Code == "" {
+					t.Fatalf("refused result carries no refusal code")
 				}
 			default:
+				if tc.stage != "" && got.UnknownStage != tc.stage {
+					t.Fatalf("unknown stage = %q, want %q", got.UnknownStage, tc.stage)
+				}
 				if got.Detail == "" {
 					t.Fatalf("indeterminate result carries no detail")
 				}
@@ -275,25 +228,25 @@ func TestClassifyLookup(t *testing.T) {
 		{
 			name:   "found",
 			status: http.StatusOK,
-			body:   `{"kind":"session-input","found":true,"receipt":` + testReceiptJSON + `}`,
+			body:   `{"outcome":"found","kind":"session-input","finding":{"receipt":` + testReceiptJSON + `,"observed_at":"2026-01-01T00:00:02Z","coverage":["record"],"source":"agent-postgres"}}`,
 			want:   LookupFound,
 		},
 		{
 			name:   "gap unknown record",
-			status: http.StatusNotFound,
-			body:   `{"kind":"session-input","found":false,"gap":{"reason":"unknown","scope":"record"}}`,
+			status: http.StatusOK,
+			body:   `{"outcome":"gap","kind":"session-input","gap":{"reason":"unknown","scope":"record","observed_at":"t","source":"agent-postgres"}}`,
 			want:   LookupGap,
 		},
 		{
-			name:   "gap unavailable content",
-			status: http.StatusServiceUnavailable,
-			body:   `{"kind":"session-input","found":false,"gap":{"reason":"unavailable","scope":"content"}}`,
+			name:   "gap expired",
+			status: http.StatusOK,
+			body:   `{"outcome":"gap","kind":"session-input","gap":{"reason":"expired","scope":"record"}}`,
 			want:   LookupGap,
 		},
 		{
 			name:   "refused",
 			status: http.StatusForbidden,
-			body:   `{"error":"denied","reason":"denied"}`,
+			body:   `{"outcome":"refused","refusal":{"code":"denied","reason":"access_missing"}}`,
 			want:   LookupRefused,
 		},
 		{
@@ -303,33 +256,21 @@ func TestClassifyLookup(t *testing.T) {
 			want:   LookupIndeterminate,
 		},
 		{
-			name:   "400 invalid_request",
+			name:   "400 invalid",
 			status: http.StatusBadRequest,
-			body:   `{"error":"invalid_request","reason":"missing_identity"}`,
+			body:   `{"outcome":"refused","refusal":{"code":"invalid","reason":"missing_field"}}`,
 			want:   LookupRefused,
 		},
 		{
-			name:   "409 without a conflict reason",
-			status: http.StatusConflict,
-			body:   `{"error":"something_else"}`,
-			want:   LookupIndeterminate,
-		},
-		{
-			name:   "429 capacity denied",
-			status: http.StatusTooManyRequests,
-			body:   `{"error":"capacity_denied","reason":"capacity"}`,
-			want:   LookupRefused,
-		},
-		{
-			name:   "503 is not a refusal",
+			name:   "503 unknown storage",
 			status: http.StatusServiceUnavailable,
-			body:   `{"error":"verification_unavailable"}`,
+			body:   `{"outcome":"unknown","stage":"storage"}`,
 			want:   LookupIndeterminate,
 		},
 		{
 			name:   "found without a receipt",
 			status: http.StatusOK,
-			body:   `{"found":true}`,
+			body:   `{"outcome":"found","kind":"session-input","finding":{}}`,
 			want:   LookupIndeterminate,
 		},
 		{
@@ -345,18 +286,18 @@ func TestClassifyLookup(t *testing.T) {
 			if got.Kind != tc.want {
 				t.Fatalf("classifyLookup = %v, want %v", got.Kind, tc.want)
 			}
-			if tc.want == LookupGap && got.Gap == "" {
+			if tc.want == LookupGap && (got.Gap == nil || got.Gap.Reason == "") {
 				t.Fatalf("gap result carries no gap description")
 			}
-			if tc.want == LookupFound && len(got.Receipt) == 0 {
-				t.Fatalf("found result carries no receipt")
+			if tc.want == LookupFound && (len(got.Receipt) == 0 || len(got.Finding) == 0) {
+				t.Fatalf("found result carries no receipt or finding")
 			}
 		})
 	}
 }
 
 // TestLookupRequestShape checks the lookup query replays the original identity
-// and carries nothing else: no scope, no credentials, no route beyond /lookup.
+// and carries the fixed instance id.
 func TestLookupRequestShape(t *testing.T) {
 	host := newTestHost(t)
 	client := host.client(t)
@@ -384,6 +325,9 @@ func TestLookupRequestShape(t *testing.T) {
 	if auth := req.header.Get("Authorization"); auth != "" {
 		t.Fatalf("lookup carried credentials %q, want none", auth)
 	}
+	if got := req.header.Get(agentInstanceHeader); got != testAgentInstance {
+		t.Fatalf("lookup instance header = %q, want %q", got, testAgentInstance)
+	}
 }
 
 // TestAdmitRefusesPathEscape checks that a session id cannot retarget the
@@ -402,6 +346,62 @@ func TestAdmitRefusesPathEscape(t *testing.T) {
 	}
 	if admits, lookups := host.counts(); admits != 0 || lookups != 0 {
 		t.Fatalf("path escape reached the host: %d admissions and %d lookups", admits, lookups)
+	}
+}
+
+// TestHostClientRefusesToSendWithoutInstance checks the fail-closed rule: no
+// business request leaves before the handshake fixed an instance id.
+func TestHostClientRefusesToSendWithoutInstance(t *testing.T) {
+	host := newTestHost(t)
+	client, err := NewHostClient(host.URL())
+	if err != nil {
+		t.Fatalf("NewHostClient: %v", err)
+	}
+	if _, err := client.Admit(context.Background(), AdmitRequest{
+		OperationID:  "op-1",
+		SessionID:    "s-1",
+		PremiseBasis: "basis-7",
+		ContentText:  "hello",
+	}); !errors.Is(err, ErrAgentInstanceUnpinned) {
+		t.Fatalf("Admit error = %v, want ErrAgentInstanceUnpinned", err)
+	}
+	if admits, lookups := host.counts(); admits != 0 || lookups != 0 {
+		t.Fatalf("unpinned client reached the host: %d admissions and %d lookups", admits, lookups)
+	}
+}
+
+// TestAgentInstanceMismatchLabel checks the exported classifier the local host
+// uses to turn the Agent refusal into its own fail-closed branch.
+func TestAgentInstanceMismatchLabel(t *testing.T) {
+	if !AgentInstanceMismatch(&Refusal{Code: "denied", Reason: "instance_mismatch"}) {
+		t.Fatalf("instance_mismatch was not recognized")
+	}
+	for _, other := range []*Refusal{nil, {Code: "denied", Reason: "access_expired"}, {Code: "conflict", Reason: "instance_mismatch"}} {
+		if AgentInstanceMismatch(other) {
+			t.Fatalf("AgentInstanceMismatch(%+v) = true", other)
+		}
+	}
+}
+
+// TestTechnicalDetailHasNoUpstreamText checks T6: the detail carried into a
+// stored last_error is a category, never the upstream body or a local path.
+func TestTechnicalDetailHasNoUpstreamText(t *testing.T) {
+	body := []byte(`{"error":"boom","detail":"C:\\Users\\owner\\secret.txt","message":"provider-key"}`)
+	for name, detail := range map[string]string{
+		"admit":  classifyAdmit(http.StatusInternalServerError, body).Detail,
+		"lookup": classifyLookup(http.StatusInternalServerError, body).Detail,
+		"create": classifyCreate(http.StatusInternalServerError, body).Detail,
+		"list":   classifySessionList(http.StatusInternalServerError, body).Detail,
+		"read":   classifySessionRead(http.StatusInternalServerError, body).Detail,
+	} {
+		for _, forbidden := range []string{"C:\\", "secret.txt", "provider-key", "boom"} {
+			if strings.Contains(detail, forbidden) {
+				t.Fatalf("%s detail carries upstream text %q: %q", name, forbidden, detail)
+			}
+		}
+		if detail == "" {
+			t.Fatalf("%s detail is empty", name)
+		}
 	}
 }
 

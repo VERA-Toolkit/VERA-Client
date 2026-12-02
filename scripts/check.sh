@@ -11,4 +11,8 @@ fi
 go vet ./...
 go test ./...
 go build ./...
-printf 'CHECKS_PASS (gofmt, vet, test, build)\n'
+if go list -deps ./... | grep -qi 'vera-router'; then
+  printf 'vera-router must not be a dependency of VERA-Client\n' >&2
+  exit 1
+fi
+printf 'CHECKS_PASS (gofmt, vet, test, build, no-vera-router)\n'

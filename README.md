@@ -1,16 +1,18 @@
 # VERA-Client
 
-User-facing client and local-host scaffold.
+User-facing client and development-only local host.
 
 ## Status
 
 The SQLite-backed client store, a thin store-before-send layer for session
 inputs, a bounded local index for unresolved session creations, and a
-**development-only, unauthenticated, unisolated** local web host
-(`cmd/vera-client-host`) that serves one page and a same-origin JSON API on
-loopback. No production service, authorization, real model or production
-endpoint is implemented. The public/private release boundary must be confirmed
-before pushing further internal contracts.
+**local-development, loopback-only** local web host (`cmd/vera-client-host`)
+that serves one page and a same-origin JSON API on loopback. The host checks the
+actual loopback `Host`, requires a same-origin `Origin` on mutations, and pins
+the Agent instance id at startup; it still has no authentication, authorization
+lifecycle, isolation, TLS or multi-user support. No production service, real
+model or production endpoint is implemented. The public/private release
+boundary must be confirmed before pushing further internal contracts.
 
 ## Requirements and checks
 
@@ -23,6 +25,9 @@ bash scripts/check.sh
 ```
 
 The checks use shared user Go caches and run with GOWORK=off and GOTOOLCHAIN=local.
+`scripts/check.sh` also fails if `go list -deps ./...` contains `vera-router`.
+The store/sender tests that need Windows SKIP on other platforms; the Windows
+gate used for this change reported 0 skipped tests.
 
 ## Dependencies
 
@@ -128,74 +133,120 @@ Boundaries of these guarantees:
   store degrades to SQLite's own integrity and transaction checks rather than an
   absolute guarantee of exclusivity.
 
-## Development-only local web host
+## Local-development local web host
 
-> **DEVELOPMENT ONLY — unauthenticated, unisolated.** The host has no
-> authentication, authorization lifecycle, isolation, TLS or multi-user support
-> and no CORS. It refuses a non-loopback listener and must never be exposed. The
-> page and every response say `development-only, unauthenticated, unisolated`;
-> that label is not a security control.
+> **LOCAL DEVELOPMENT ONLY.** The host has no authentication, authorization
+> lifecycle, isolation, TLS or multi-user support and must never be exposed. It
+> refuses a non-loopback listener. What it does enforce is the minimum trusted
+> wiring: the actual loopback `Host` on every request, a same-origin `Origin` on
+> every mutation, and the Agent instance id fixed at startup. The page and every
+> response say `local-development, loopback-only, same-origin-checked`; that
+> label is not a security control.
 
 The host starts only with an explicit `--agent` URL, binds only to `127.0.0.1`,
-and opens the existing client store before serving. It does not migrate, scan or
-repair the store, and it does not call a provider or the cloud.
+and opens the existing client store before serving. `--listen` defaults to
+`127.0.0.1:8787` (port 0 picks a free port); the command prints the actual
+`http://127.0.0.1:<port>` it is serving. It does not migrate, scan or repair the
+store, and it does not call a provider or the cloud. A startup `GET /health` of
+the Agent fixes the instance id used by every later forwarded request; an
+unreachable Agent does not block startup.
 
 ```sh
 # 1. Start the Agent development host first (see the VERA-Agent module):
-#    VERA_AGENT_PG_DSN=... go run ./cmd/vera-agent-dev --dev-unauthenticated --addr 127.0.0.1:0
+#    VERA_AGENT_PG_DSN=... go run ./cmd/vera-agent-dev --dev-unauthenticated --listen 127.0.0.1:0
 
 # 2. Start the local Client host. --dir defaults to %LOCALAPPDATA%\VERA\client.
-go run ./cmd/vera-client-host --agent http://127.0.0.1:<agent-port> --addr 127.0.0.1:8787
+go run ./cmd/vera-client-host --agent http://127.0.0.1:<agent-port> --listen 127.0.0.1:8787
 ```
 
 | Method and path | Purpose |
 | --- | --- |
 | `GET /` | The one embedded page. |
-| `POST /api/sessions` | Create a session for the supplied `operation_id`; an omitted id is generated and returned. |
+| `GET /api/health` | `status` `ok`/`degraded`, this host's instance id, and the Agent's instance, schema and model/tool counters when reachable. |
+| `POST /api/sessions` | Create a session for the supplied `operation_id`; an omitted id is generated and echoed in the receipt. |
 | `GET /api/sessions` | One bounded Agent page, merged with local state for those session ids only. |
 | `GET /api/sessions/{id}` | Read one Agent session, with the recovered local state. |
 | `POST /api/sessions/{id}/inputs` | Store and send one input through the existing `Sender`. |
-| `POST /api/creations/{id}/reconcile` | Recover one unresolved creation by the original identity; lookup only, never a new creation. |
-| `GET /api/lookup?kind=session-input\|session-create&id=...` | Read-only original-identity lookup. |
+| `GET /api/lookup?kind=session-input\|session-create&id=...` | Read-only original-identity lookup; it never creates, resends or repairs local state. |
 
-The local API is a transport mapping, not a frozen contract:
+The local API follows the P00-01 L2 contract shape (branch fields named by
+`outcome`), not a private transport:
 
-- `200` accepted/found, `202` **not** success (`state:"unknown"`: reconcile the
-  same identity, never create a new one), `400` invalid request, `404` gap,
-  `409` definite refusal, `507` the bounded unresolved index is full and the new
-  creation was refused before sending, `502` Agent unreachable or indeterminate,
-  `500` local persistence failure (`state:"not-sent"` means no request was
-  issued).
-- The body `state` is authoritative. `"not-sent"` is the only failure that
-  proves no request was issued.
+- Create: `201 created` / `200 replayed` with the Agent's creation receipt,
+  `400`/`403` refused, `202 unknown` + `stage:"commit"` + `operation`, and
+  `500 {"outcome":"not-sent","reason":"association_not_durable"|"creation_index_full"}`
+  only when no request was issued.
+- List: `200 listed` with `sessions[]`, `has_more`, an optional `next_cursor`
+  and `unresolved_creations`; `400` invalid or `502 refused/unavailable`.
+- Get: `200 found` with `session{...}` (and optional `local`), or `200 gap`; a
+  domain refusal is `403`, an unreachable Agent is `502`.
+- Input: `200 accepted`/`replayed` with the receipt, `409 refused/conflict` with
+  the Agent's `content_mismatch`/`target_mismatch`/`premise_mismatch`, `400`,
+  `403`, `422`, `500 not-sent` (zero requests; `association_not_durable` or
+  `association_unreadable`), `202 unknown` with `stage:"commit"`, or `503 unknown`
+  with `stage:"preflight"` when the Agent reported a storage/preflight failure.
+- Lookup: `200 found` with the Agent's `finding`, `200 gap`, `403`/`400`/`422`
+  refused, or a top-level `502/503 {"outcome":"unknown","kind":…,"stage":…,
+  "observed_at":…}` (`storage` uses 503, `agent-unreachable` uses 502).
+- Do not treat `202 unknown` as success: reconcile the same identity, never
+  create a new one. `"not-sent"` is the only answer that proves no request was
+  issued.
+
+### Trusted wiring
+
+- **Host.** Every request's `Host` must be the actual loopback listen address
+  (`127.0.0.1:<port>`); anything else is `400 refused/invalid/host_not_allowed`
+  before a handler runs. This is the DNS-rebinding guard.
+- **Origin.** Every mutation (`POST`) must carry
+  `Origin: http://127.0.0.1:<port>`. A missing or foreign origin, or a
+  `Sec-Fetch-Site` other than `same-origin`/`none`, is
+  `403 refused/denied/origin_not_allowed`. Reads only get the Host check.
+- **Agent instance.** The startup handshake fixes `instance_id`; every forwarded
+  request carries `X-VERA-Agent-Instance`. Without a fixed id the host fails
+  closed rather than sending (`502 refused/unavailable`,
+  `reason:"agent_instance_not_pinned"`), and the Agent's `instance_mismatch`
+  refusal becomes `502 refused/unavailable` with
+  `reason:"agent_instance_changed"`; mutations are not retried automatically.
+- **Secrets.** The page, responses, Client SQLite store and logs contain no DSN,
+  provider key or sent content text; receipts carry `digest`/`length`, never the
+  body. The page does keep an **unsent** input and the pending operation id in
+  browser `localStorage` (`vera.client.pendingInput`) so a refresh can retry it;
+  that is page data, not Client SQLite, not a receipt and not a log. Provider/DB
+  secrets never reach the page. Every response keeps `Cache-Control: no-store`.
 
 ### Durable local state for the page
 
 The host adds no schema and never scans `assoc:v1:*` or `state:v1:*`. It writes
 three deterministic keys in the existing key-value table:
 
-- `create:v1:<operation_id>` — the durable creation attempt. It is written
-  `pending`, then `sent`, before the creation request; an unclear answer is
-  reconciled by the same `kind=session-create` identity and is never resent or
-  replaced by a new identity. A page reload that lost the response keeps the
-  operation id and can only reconcile it.
+- `create:v1:<operation_id>` — the durable creation attempt, including the
+  Agent's creation receipt (session id and title) so a replay can return the
+  original receipt unchanged. It is written `pending`, then `sent`, before the
+  creation request; an unclear answer is reconciled by the same
+  `kind=session-create` identity and is never resent or replaced by a new
+  identity. A page reload that lost the response keeps the operation id and can
+  only look it up.
 - `state:v1:<session_id>` — the known creation identity and up to 20 known input
   operation ids with their last state. A reload recovers the known operation
   identities from here instead of inventing new ones. Every listed session is
   read through this key; a full scan of `assoc:v1:*` or `state:v1:*` does not
-  exist.
+  exist. The contract's `local` view exposes only `create_operation_id`,
+  `created_at`, `inputs[{operation_id,state}]` and a read `error`.
 - `index:v1:create:unresolved` — one bounded list (at most 50 operation ids) of
   creations that are not terminal yet. It exists only to discover an operation
   whose browser-side id was lost; each id still resolves to its own
   `create:v1:<operation_id>` record, which stays authoritative. A full index
-  refuses a new creation **before** any request (`507`, zero HTTP); it never
-  evicts an unresolved entry silently. Terminal records free their slot when
-  stored or read. The page lists the index under "Unresolved creations" and
-  "Look up original operation" calls only `GET /lookup?kind=session-create`; it
-  never resends a creation.
+  refuses a new creation **before** any request (`500 not-sent`, zero HTTP); it
+  never evicts an unresolved entry silently. Terminal records free their slot
+  when stored or read. The page lists the index under "Unresolved creations" and
+  "Look up original operation" calls only the read-only
+  `GET /api/lookup?kind=session-create`; it never resends a creation and does not
+  rewrite local state.
 - Input associations stay under `assoc:v1:<operation_id>`; the session index
-  only points at them. Dropping an old reference from the bounded input list does
-  not delete its association.
+  only points at them. Each association stores the Agent's receipt (no content
+  text), the request digest, the non-secret content/premise digests, the state
+  and any closed refusal code/reason. Dropping an old reference from the bounded
+  input list does not delete its association.
 
 ### Write order and crash windows
 
@@ -216,10 +267,10 @@ nothing. A crash after step 3 but before or during step 4 is reconciled by the
 original-identity lookup; a gap becomes `unknown` and stays in the index. A
 terminal record removes its index entry best-effort; a failed removal is cleaned
 the next time the index is read. Any index write failure fails the call before
-the request (`ErrCreationNotSent` for a pending/new record; `500` with the
-honest existing state for a `sent`/`unknown` record), and the lifecycle's mutex
-serializes the index read-modify-write so two concurrent creations cannot lose
-one entry.
+the request (`ErrCreationNotSent` for a pending/new record; `202 unknown` for a
+`sent`/`unknown` record whose outcome is not this call's to claim), and the
+lifecycle's mutex serializes the index read-modify-write so two concurrent
+creations cannot lose one entry.
 
 The host serializes local state changes with one mutex because the key-value
 store has no compare-and-swap; it is a one-page development host, not a
@@ -229,8 +280,9 @@ multi-client service.
 
 - One page, no frontend framework, no build step, no SPA, no remote font,
   script or analytics.
-- Same-origin only by default; no CORS, no origin allowlist and no additional
-  security gate.
+- Same-origin only: the page uses relative URLs and the browser supplies
+  `Origin`; the host accepts only the actual loopback Host and Origin. There is
+  no CORS policy, because no cross-origin request is meant to work.
 - The receipt shown for an input is the Agent's acknowledgement, **not** a model
   answer. The page and this README do not claim an end-to-end model chain.
 - Clearing browser storage no longer loses a known unresolved creation: the
@@ -250,16 +302,18 @@ typed record in the existing key-value store.
 
 One record per operation identity, stored under `assoc:v1:<operation_id>` as JSON
 with `operation_id`, `session_id`, `target_agent`, `target_scope`,
-`request_digest`, `state`, `created_at`, `updated_at`, `receipt` and
-`last_error`. The receipt is the host's admission receipt stored verbatim; the
-client does not restate it.
+`request_digest`, `content_digest`, `premise_digest`, `state`, `created_at`,
+`updated_at`, `receipt`, `last_error`, `refusal_code` and `refusal_reason`. The
+receipt is the Agent's admission receipt stored verbatim; its content branch
+carries only `digest` and `length`, never the text.
 
 The record keeps the non-secret minimum a reconciliation needs — the original
-operation identity, the session, the target agent and scope, and the digest —
+operation identity, the session, the target agent and scope, and the digests —
 and stores no body text, credential or secret. `target_agent` and `target_scope`
 come from the caller and are persisted with `pending`, before any request is
 issued; they are digested but not sent, because the development host fixes its
-own subject and scope and its admission body accepts neither.
+own subject and scope and its admission body accepts neither. The content and
+premise digests let a replay name which part changed without keeping the text.
 
 `last_error` is always one line of at most 240 bytes plus an ellipsis, whichever
 branch wrote it: a host answer can make it neither large nor multi-line. The
@@ -293,8 +347,9 @@ the `pending` or `sent` record could not be made durable. `ErrOutcomeNotRecorded
 means a request may have been sent and its result could not be stored, so it
 never means zero sends. A transport failure is likewise never zero sends: see
 below. A repeated request with the same operation id is answered from the stored
-record: `accepted` and `failed` are returned as they are, and a different request
-under the same id returns `ErrAssociationConflict` without sending.
+record: `accepted` is returned with the original receipt (the L2 host labels it
+`replayed`), `failed` with its closed refusal, and a different request under the
+same id returns `ErrAssociationConflict` without sending.
 
 ### Refusal or unknown
 
@@ -304,46 +359,33 @@ decided by the **status class**, never by a word in the body alone:
 
 - **Definite refusal** (recorded `failed`, no receipt can exist, no lookup is
   owed): **any 4xx except 408 and 499**. The peer rejected the request itself and
-  processed nothing — 400 malformed, missing or invalid (the development host's
-  `invalid_request` with reasons such as `missing_identity` or `invalid_json`),
-  401/403 not permitted, 422 unsupported. A 4xx body only labels the refusal, so
-  an unreadable body is still a refusal, and a rejected request is never left
-  waiting in `unknown` for a receipt that cannot exist.
+  processed nothing — 400 invalid, 401/403 not permitted, 409 the same identity
+  with a different content/target/premise, 422 unsupported. A 4xx body only
+  labels the refusal (its closed `code`/`reason` are stored), so an unreadable
+  body is still a refusal, and a rejected request is never left waiting in
+  `unknown` for a receipt that cannot exist.
 - **408 Request Timeout and 499 are not refusals.** Both can arrive after the
   peer received the request: the read timed out, or the client or an
   intermediary closed the exchange before the answer was written. Neither proves
   the input was not admitted, so they are recorded `unknown` and reconciled by
   one identity lookup, exactly like a 5xx.
-- **409 conflict needs its closed reason.** When the body names `conflict`,
-  `binding_conflict` or `position_conflict`, this attempt was not admitted and it
-  is a refusal. When the body cannot be read, an admission record may already
-  exist for the identity, so the association is reconciled instead of being
-  overwritten with a failure.
 - **429 is always a definite refusal.** The status is reserved for
-  `capacity_denied` and `resource_denied`, so it is final even without a body.
+  capacity/resource denial, so it is final even without a body.
 - **Unknown** (recorded `unknown`, reconciled by one lookup): a transport
-  failure, **any 5xx** (`503` `recording_unavailable`/`verification_unavailable`,
-  `504` `operation_timeout`, `storage_unavailable`, an `indeterminate` commit),
-  408, 499, a 2xx without an admission receipt, and any body that cannot be
-  classified. `unavailable` is not a refusal: on a 503 it says a dependency is
+  failure, **any 5xx** (a storage/preflight `unknown`, `504`, an indeterminate
+  commit), 408, 499, a 2xx without an admission receipt, and any body that cannot
+  be classified. `unavailable` is not a refusal: on a 5xx it says a dependency is
   missing, not that this input was turned away, and a receipt may already exist.
 
 A status code is never read as proof that the input was not admitted when it is
 5xx, 408 or 499; conversely, the rest of the 4xx class is final even when its
 body uses a word such as `unavailable`.
 
-#### Residual window on an unreadable 409
-
-The reconciliation path is not a full comparison. A lookup returns the host's
-receipt but **not the request digest**, so when an unreadable 409 is reconciled
-and the lookup hits, the record can become `accepted` holding the receipt of an
-**earlier binding of the same identity**. That earlier receipt carries its own
-content and premise, so the caller can compare them with what it meant to send —
-but this client cannot make that comparison for the caller and does not claim to.
-The local digest guard normally prevents a second, different request under one
-operation id, so this is a residual window rather than the expected path. It is
-not "fully reconciled": the fact that the binding differs is visible only in the
-stored receipt.
+A replay that changes the content, target or premise of the same operation id is
+rejected locally before sending: `ErrAssociationConflict` carries the matching
+`content_mismatch`, `target_mismatch` or `premise_mismatch` reason. The host maps
+it, and any Agent `409 refused/conflict`, to `409 refused/conflict` with that
+reason and never reuses the earlier accepted receipt.
 
 ### Result unknown
 
@@ -367,8 +409,11 @@ accepted.
 - **Route scope of this layer:** the send path uses `POST /sessions/{id}/inputs`
   and `GET /lookup` (`kind=session-input`). The local web host additionally uses
   the three directory routes, `POST /sessions`, `GET /sessions` and
-  `GET /sessions/{id}`, plus `GET /lookup` with `kind=session-create` for the
-  creation identity. No other route is implemented.
+  `GET /sessions/{id}`, `GET /lookup` with `kind=session-create` for the creation
+  identity, and `GET /health` for the startup handshake and the local health
+  probe. No other route is implemented.
+- Every forwarded request carries `X-VERA-Agent-Instance`, the id fixed by the
+  startup handshake. No business request is sent before that id exists.
 - Only plain HTTP on `127.0.0.1` is accepted; credentials, TLS, paths and
   queries in the base URL are refused. The development host has no
   authentication or isolation, so the client adds none.
