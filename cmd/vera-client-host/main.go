@@ -4,9 +4,10 @@
 // page and a same-origin JSON API on loopback.
 //
 // It is not a production entry point. It binds only to 127.0.0.1, has no
-// authentication, isolation or transport security, and starts only with an
-// explicit --agent URL. It opens the local client store before serving and does
-// not migrate, scan or repair it.
+// authentication, authorization lifecycle or transport security, and starts
+// only with an explicit --agent URL. The actual listen address fixes the
+// accepted Host and Origin and is printed at startup. It opens the local client
+// store before serving and does not migrate, scan or repair it.
 package main
 
 import (
@@ -34,7 +35,7 @@ func main() {
 func run(args []string) int {
 	fs := flag.NewFlagSet("vera-client-host", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	addr := fs.String("addr", "127.0.0.1:8787", "loopback listen address (127.0.0.1 only)")
+	listen := fs.String("listen", "127.0.0.1:8787", "loopback listen address, 127.0.0.1 only (port 0 picks a free port)")
 	agent := fs.String("agent", "", "Agent development host base URL, for example http://127.0.0.1:51760")
 	dir := fs.String("dir", "", "client store directory (default %LOCALAPPDATA%\\VERA\\client)")
 	if err := fs.Parse(args); err != nil {
@@ -42,10 +43,10 @@ func run(args []string) int {
 	}
 	if *agent == "" {
 		fmt.Fprintln(os.Stderr, "refusing to start: --agent is required")
-		fmt.Fprintln(os.Stderr, "this host is development-only, unauthenticated and unisolated")
+		fmt.Fprintln(os.Stderr, "this host is local-development, loopback-only and same-origin-checked")
 		return 2
 	}
-	if err := validateLoopbackAddr(*addr); err != nil {
+	if err := validateLoopbackAddr(*listen); err != nil {
 		fmt.Fprintf(os.Stderr, "invalid listen address: %v\n", err)
 		return 2
 	}
@@ -64,13 +65,7 @@ func run(args []string) int {
 		storeDir = client.DefaultDir()
 	}
 
-	handler, err := hostapi.NewHandler(hostapi.Config{AgentBaseURL: *agent, Store: store})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "build local host: %v\n", err)
-		return 1
-	}
-
-	listener, err := net.Listen("tcp", *addr)
+	listener, err := net.Listen("tcp", *listen)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "listen: %v\n", err)
 		return 1
@@ -79,6 +74,17 @@ func run(args []string) int {
 	if !ok || !tcpAddr.IP.Equal(net.IPv4(127, 0, 0, 1)) {
 		_ = listener.Close()
 		fmt.Fprintf(os.Stderr, "refusing non-loopback listener %q\n", listener.Addr())
+		return 1
+	}
+
+	handler, err := hostapi.NewHandler(hostapi.Config{
+		AgentBaseURL: *agent,
+		Store:        store,
+		ListenAddr:   listener.Addr().String(),
+	})
+	if err != nil {
+		_ = listener.Close()
+		fmt.Fprintf(os.Stderr, "build local host: %v\n", err)
 		return 1
 	}
 
@@ -99,9 +105,9 @@ func run(args []string) int {
 		_ = srv.Shutdown(shutdownCtx)
 	}()
 
-	log.Printf("!!! DEVELOPMENT ONLY: unauthenticated, unisolated, no transport security !!!")
+	log.Printf("!!! LOCAL DEVELOPMENT ONLY: loopback-only, same-origin-checked, agent-instance-pinned, no user auth/TLS !!!")
 	log.Printf("agent=%s store=%s", *agent, storeDir)
-	log.Printf("listening on http://%s", listener.Addr())
+	log.Printf("listening on http://%s (same-origin page at http://%s/)", listener.Addr(), listener.Addr())
 
 	if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintf(os.Stderr, "serve: %v\n", err)

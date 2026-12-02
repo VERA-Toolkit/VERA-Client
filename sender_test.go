@@ -16,9 +16,19 @@ import (
 	"testing"
 )
 
-// testReceiptJSON is an opaque host receipt. The client stores it verbatim and
-// does not restate its shape, so the test only needs a stable JSON value.
-const testReceiptJSON = `{"session_id":"11111111-1111-4111-8111-111111111111","accepted_at":"2026-01-01T00:00:00Z"}`
+// testReceiptJSON is an opaque Agent admission receipt. The client stores it
+// verbatim and does not restate its shape, so the test only needs a stable
+// JSON value matching the contract's no-body receipt.
+const testReceiptJSON = `{"operation":{"version":"agent-session-input-v1","scope":"dev:local","kind":"session-input","id":"op-1"},` +
+	`"acceptance":{"fact":"accepted","stored_in":"agent-postgres","schema_version":4,"accepted_at":"2026-01-01T00:00:00Z"},` +
+	`"target":{"mode":"existing","session_id":"11111111-1111-4111-8111-111111111111"},` +
+	`"content":{"kind":"text","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","length":5},` +
+	`"session":{"session_id":"11111111-1111-4111-8111-111111111111","title":"Session 11111111","created_at":"2026-01-01T00:00:00Z"},` +
+	`"processing":{"state":"accepted-not-executed"}}`
+
+// testAgentInstance is the instance id the test host expects and the test client
+// pins before any business request.
+const testAgentInstance = "agent-test-1"
 
 // hostRequest is one request the test host received.
 type hostRequest struct {
@@ -50,9 +60,9 @@ func newTestHost(t *testing.T) *testHost {
 	t.Helper()
 	h := &testHost{
 		admitStatus:  http.StatusOK,
-		admitBody:    `{"accepted":true,"receipt":` + testReceiptJSON + `}`,
+		admitBody:    `{"outcome":"accepted","receipt":` + testReceiptJSON + `}`,
 		lookupStatus: http.StatusOK,
-		lookupBody:   `{"kind":"session-input","found":true,"receipt":` + testReceiptJSON + `}`,
+		lookupBody:   `{"outcome":"found","kind":"session-input","finding":{"receipt":` + testReceiptJSON + `,"observed_at":"2026-01-01T00:00:02Z","coverage":["record"],"source":"agent-postgres"}}`,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /sessions/{id}/inputs", func(w http.ResponseWriter, r *http.Request) {
@@ -68,6 +78,10 @@ func newTestHost(t *testing.T) *testHost {
 		status, body := h.lookupStatus, h.lookupBody
 		h.mu.Unlock()
 		writeTestResponse(w, status, body)
+	})
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		h.record(r, "health")
+		writeTestResponse(w, http.StatusOK, `{"status":"ok","instance_id":"`+testAgentInstance+`","schema_version":4,"contract_version":"agent-session-input-v1","model_calls":0,"tool_calls":0}`)
 	})
 	h.srv = httptest.NewServer(mux)
 	t.Cleanup(h.srv.Close)
@@ -130,12 +144,15 @@ func (h *testHost) client(t *testing.T) *HostClient {
 	if err != nil {
 		t.Fatalf("NewHostClient(%q): %v", h.URL(), err)
 	}
+	// The test host is the fixed development instance; business requests must
+	// carry its id.
+	c.PinAgentInstance(testAgentInstance)
 	return c
 }
 
 func writeTestResponse(w http.ResponseWriter, status int, body string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("X-VERA-Warning", "development-only, unauthenticated, unisolated")
+	w.Header().Set("X-VERA-Warning", "local-development, loopback-only, same-origin-checked")
 	w.WriteHeader(status)
 	_, _ = io.WriteString(w, body)
 }
@@ -367,6 +384,28 @@ func TestSenderAcceptedOnceAndReceiptPersisted(t *testing.T) {
 	}
 }
 
+// TestSenderStoresNoContentText checks the secret-isolation rule at the
+// durable store: the original UTF-8 content text never appears in the SQLite
+// value or in the stored receipt.
+func TestSenderStoresNoContentText(t *testing.T) {
+	host := newTestHost(t)
+	sender, store := newTestSender(t, host)
+	rec, err := sender.Send(context.Background(), testSendRequest())
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if strings.Contains(string(rec.Receipt), "hello") {
+		t.Fatalf("receipt carries the content text: %s", rec.Receipt)
+	}
+	raw, err := store.Get(associationKey("op-1"))
+	if err != nil {
+		t.Fatalf("Get stored association: %v", err)
+	}
+	if strings.Contains(string(raw), "hello") {
+		t.Fatalf("stored association carries the content text: %s", raw)
+	}
+}
+
 // TestSenderUnknownThenLookupMissStaysUnknown is acceptance ③ and the miss half
 // of ④: an indeterminate answer becomes unknown, one identity lookup follows,
 // and a second Send neither resends nor forgets the gap.
@@ -375,9 +414,9 @@ func TestSenderUnknownThenLookupMissStaysUnknown(t *testing.T) {
 	sender, store := newTestSender(t, host)
 	host.answer(
 		http.StatusServiceUnavailable,
-		`{"error":"indeterminate","outcome":"indeterminate","stage":"commit"}`,
-		http.StatusNotFound,
-		`{"kind":"session-input","found":false,"gap":{"reason":"unknown","scope":"record"}}`,
+		`{"outcome":"unknown","stage":"commit"}`,
+		http.StatusOK,
+		`{"outcome":"gap","kind":"session-input","gap":{"reason":"unknown","scope":"record"}}`,
 	)
 
 	rec, err := sender.Send(context.Background(), testSendRequest())
@@ -431,9 +470,9 @@ func TestSenderUnknownLookupHitBecomesAccepted(t *testing.T) {
 	sender, store := newTestSender(t, host)
 	host.answer(
 		http.StatusServiceUnavailable,
-		`{"error":"storage_unavailable","message":"persistence is unavailable"}`,
+		`{"outcome":"unknown","stage":"storage"}`,
 		http.StatusOK,
-		`{"kind":"session-input","found":true,"receipt":`+testReceiptJSON+`}`,
+		`{"outcome":"found","kind":"session-input","finding":{"receipt":`+testReceiptJSON+`}}`,
 	)
 
 	rec, err := sender.Send(context.Background(), testSendRequest())
@@ -477,6 +516,7 @@ func TestSenderBrokenExchangeIsUnknown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewHostClient: %v", err)
 	}
+	client.PinAgentInstance(testAgentInstance)
 	kv := &failingKV{}
 	sender := NewSender(kv, client)
 
@@ -484,14 +524,14 @@ func TestSenderBrokenExchangeIsUnknown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Send returned %v, want an unknown association and no error", err)
 	}
-	if errors.Is(err, ErrNotSent) {
-		t.Fatalf("Send reported zero sends for a sent request")
-	}
 	if rec.State != StateUnknown {
 		t.Fatalf("state = %q, want %q", rec.State, StateUnknown)
 	}
 	if rec.LastError == "" {
 		t.Fatalf("unknown association did not record why")
+	}
+	if strings.Contains(rec.LastError, "http://") || strings.Contains(rec.LastError, "127.0.0.1") {
+		t.Fatalf("last_error carries the request URL: %q", rec.LastError)
 	}
 	raw, ok := kv.value(associationKey("op-1"))
 	if !ok {
@@ -528,9 +568,9 @@ func TestSenderUnavailableStaysUnknown(t *testing.T) {
 	sender, store := newTestSender(t, host)
 	host.answer(
 		http.StatusServiceUnavailable,
-		`{"error":"unavailable","reason":"unavailable"}`,
-		http.StatusNotFound,
-		`{"kind":"session-input","found":false,"gap":{"reason":"unknown","scope":"record"}}`,
+		`{"outcome":"unknown","stage":"storage"}`,
+		http.StatusOK,
+		`{"outcome":"gap","kind":"session-input","gap":{"reason":"unknown","scope":"record"}}`,
 	)
 
 	rec, err := sender.Send(context.Background(), testSendRequest())
@@ -567,9 +607,9 @@ func TestSenderBadRequestIsFailed(t *testing.T) {
 	sender, store := newTestSender(t, host)
 	host.answer(
 		http.StatusBadRequest,
-		`{"error":"invalid_request","reason":"missing_identity","message":"contract_version and operation_id are required"}`,
+		`{"outcome":"refused","refusal":{"code":"invalid","reason":"missing_identity"}}`,
 		http.StatusOK,
-		`{"found":true,"receipt":`+testReceiptJSON+`}`,
+		`{"outcome":"found","kind":"session-input","finding":{"receipt":`+testReceiptJSON+`}}`,
 	)
 
 	rec, err := sender.Send(context.Background(), testSendRequest())
@@ -579,7 +619,7 @@ func TestSenderBadRequestIsFailed(t *testing.T) {
 	if rec.State != StateFailed {
 		t.Fatalf("state = %q, want %q (last error: %s)", rec.State, StateFailed, rec.LastError)
 	}
-	if want := "refused: invalid_request/missing_identity"; rec.LastError != want {
+	if want := "refused: invalid/missing_identity"; rec.LastError != want {
 		t.Fatalf("last error = %q, want %q", rec.LastError, want)
 	}
 	if len(rec.Receipt) != 0 {
@@ -594,7 +634,7 @@ func TestSenderBadRequestIsFailed(t *testing.T) {
 	if stored["state"] != string(StateFailed) {
 		t.Fatalf("stored state = %v, want %q", stored["state"], StateFailed)
 	}
-	if stored["last_error"] != "refused: invalid_request/missing_identity" {
+	if stored["last_error"] != "refused: invalid/missing_identity" {
 		t.Fatalf("stored last_error = %v", stored["last_error"])
 	}
 
@@ -623,8 +663,8 @@ func TestSenderTimeoutStaysUnknown(t *testing.T) {
 			host.answer(
 				status,
 				"",
-				http.StatusNotFound,
-				`{"kind":"session-input","found":false,"gap":{"reason":"unknown","scope":"record"}}`,
+				http.StatusOK,
+				`{"outcome":"gap","kind":"session-input","gap":{"reason":"unknown","scope":"record"}}`,
 			)
 
 			rec, err := sender.Send(context.Background(), testSendRequest())
@@ -669,9 +709,9 @@ func TestSenderCapacityDeniedIsFailed(t *testing.T) {
 	sender, store := newTestSender(t, host)
 	host.answer(
 		http.StatusTooManyRequests,
-		`{"error":"capacity_denied","reason":"capacity"}`,
+		`{"outcome":"refused","refusal":{"code":"unavailable","reason":"capacity_denied"}}`,
 		http.StatusOK,
-		`{"found":true,"receipt":`+testReceiptJSON+`}`,
+		`{"outcome":"found","kind":"session-input","finding":{"receipt":`+testReceiptJSON+`}}`,
 	)
 
 	rec, err := sender.Send(context.Background(), testSendRequest())
@@ -681,7 +721,7 @@ func TestSenderCapacityDeniedIsFailed(t *testing.T) {
 	if rec.State != StateFailed {
 		t.Fatalf("state = %q, want %q (last error: %s)", rec.State, StateFailed, rec.LastError)
 	}
-	if want := "refused: capacity_denied/capacity"; rec.LastError != want {
+	if want := "refused: unavailable/capacity_denied"; rec.LastError != want {
 		t.Fatalf("last error = %q, want %q", rec.LastError, want)
 	}
 	if admits, lookups := host.counts(); admits != 1 || lookups != 0 {
@@ -711,9 +751,9 @@ func TestSenderBoundsEveryLastErrorBranch(t *testing.T) {
 		sender, store := newTestSender(t, host)
 		host.answer(
 			http.StatusServiceUnavailable,
-			`{"error":"indeterminate","outcome":"indeterminate","stage":"commit"}`,
-			http.StatusNotFound,
-			`{"found":false,"gap":{"reason":"`+huge+multiline+`","scope":"record"}}`,
+			`{"outcome":"unknown","stage":"commit"}`,
+			http.StatusOK,
+			`{"outcome":"gap","kind":"session-input","gap":{"reason":"`+huge+multiline+`","scope":"record"}}`,
 		)
 		if _, err := sender.Send(context.Background(), testSendRequest()); err != nil {
 			t.Fatalf("Send: %v", err)
@@ -733,7 +773,7 @@ func TestSenderBoundsEveryLastErrorBranch(t *testing.T) {
 		sender, store := newTestSender(t, host)
 		host.answer(
 			http.StatusBadRequest,
-			`{"error":"invalid","reason":"invalid","message":"`+huge+multiline+`"}`,
+			`{"outcome":"refused","refusal":{"code":"invalid","reason":"`+huge+multiline+`"}}`,
 			http.StatusOK,
 			`{}`,
 		)
@@ -784,6 +824,7 @@ func hostClientForClosedListener(t *testing.T) *HostClient {
 	if err != nil {
 		t.Fatalf("NewHostClient(%q): %v", addr, err)
 	}
+	client.PinAgentInstance(testAgentInstance)
 	return client
 }
 
@@ -794,9 +835,9 @@ func TestSenderRefusedIsFailed(t *testing.T) {
 	sender, store := newTestSender(t, host)
 	host.answer(
 		http.StatusUnprocessableEntity,
-		`{"error":"unsupported","reason":"unsupported"}`,
+		`{"outcome":"refused","refusal":{"code":"unsupported","reason":"unsupported_version"}}`,
 		http.StatusOK,
-		`{"found":true,"receipt":`+testReceiptJSON+`}`,
+		`{"outcome":"found","kind":"session-input","finding":{"receipt":`+testReceiptJSON+`}}`,
 	)
 
 	rec, err := sender.Send(context.Background(), testSendRequest())
@@ -806,7 +847,7 @@ func TestSenderRefusedIsFailed(t *testing.T) {
 	if rec.State != StateFailed {
 		t.Fatalf("state = %q, want %q", rec.State, StateFailed)
 	}
-	if want := "refused: unsupported/unsupported"; rec.LastError != want {
+	if want := "refused: unsupported/unsupported_version"; rec.LastError != want {
 		t.Fatalf("last error = %q, want %q", rec.LastError, want)
 	}
 	if admits, lookups := host.counts(); admits != 1 || lookups != 0 {

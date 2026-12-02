@@ -2,25 +2,34 @@
 
 // Package hostapi is the local, development-only web host of VERA-Client. It
 // serves one page and a small same-origin JSON API on loopback, forwards
-// session creation/list/get and input admission to the Agent development host,
-// and keeps the operation identities in the existing client store.
+// session creation/list/get, input admission and identity lookup to the Agent
+// development host, and keeps the operation identities in the existing client
+// store.
 //
-// It adds no authentication, authorization, isolation, TLS or CORS: the page and
-// every response say development-only, unauthenticated and unisolated, and the
-// command refuses a non-loopback listener.
+// It adds no authentication, authorization lifecycle, isolation or TLS, and it
+// is not a security boundary. What it does check is the minimum wiring of the
+// contract: only a loopback listener is accepted, every request must carry the
+// actual loopback Host, every mutation must be same-origin, and every forwarded
+// request carries the Agent instance id fixed at startup. The page and every
+// response say local-development, loopback-only and same-origin-checked; that
+// label is not a security control.
 package hostapi
 
 import (
+	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	client "github.com/VERA-Toolkit/VERA-Client"
@@ -30,7 +39,11 @@ import (
 const (
 	// warning is set on every response, including errors, and is also printed by
 	// the page. It is not a security control.
-	warning = "development-only, unauthenticated, unisolated"
+	warning = "local-development, loopback-only, same-origin-checked"
+
+	// contractVersion is the L2 contract version this host speaks. It is the
+	// same placeholder the Agent and the conformance fixtures use.
+	contractVersion = "agent-session-input-v1"
 
 	// agentLabel and scopeLabel are the non-secret labels stored with an input
 	// association. They name the fixed development host; they are not sent.
@@ -42,40 +55,65 @@ const (
 	devPremiseBasis = "dev-basis"
 
 	maxBodyBytes = 1 << 20
+
+	// maxLabelBytes bounds every non-secret label this host accepts for a store
+	// key or an association, matching the store layer's bound.
+	maxLabelBytes = 200
+
+	// handshakeTimeout bounds the startup handshake and one health probe.
+	handshakeTimeout = 3 * time.Second
 )
 
 // Config is the local host configuration. AgentBaseURL must be the loopback
 // base URL of the Agent development host, and Store must be an opened client
-// store.
+// store. ListenAddr is the actual address the command is listening on; it fixes
+// the allowed Host and Origin. When it is empty (tests), the handler derives the
+// allowed host from the request's local address.
 type Config struct {
 	AgentBaseURL string
 	Store        client.KVStore
+	ListenAddr   string
 }
 
 // NewHandler builds the page and API handler. It rejects a missing agent URL or
-// store instead of falling back to a default.
+// store instead of falling back to a default, validates ListenAddr when the
+// command supplies it, then performs one bounded startup handshake. An
+// unreachable Agent does not block startup: the health route reports degraded
+// and business requests fail closed until the handshake succeeds.
 func NewHandler(cfg Config) (http.Handler, error) {
 	if cfg.Store == nil {
 		return nil, errors.New("hostapi: client store is required")
+	}
+	if cfg.ListenAddr != "" {
+		if err := validateLoopbackListenAddr(cfg.ListenAddr); err != nil {
+			return nil, err
+		}
 	}
 	host, err := client.NewHostClient(cfg.AgentBaseURL)
 	if err != nil {
 		return nil, err
 	}
-	h := &handler{
-		host:     host,
-		journal:  client.NewSessionJournal(cfg.Store),
-		sessions: client.NewSessionLifecycle(cfg.Store, host),
-		sender:   client.NewSender(cfg.Store, host),
+	clientInstanceID, err := newClientInstanceID()
+	if err != nil {
+		return nil, err
 	}
+	h := &handler{
+		host:             host,
+		journal:          client.NewSessionJournal(cfg.Store),
+		sessions:         client.NewSessionLifecycle(cfg.Store, host),
+		sender:           client.NewSender(cfg.Store, host),
+		listenAddr:       cfg.ListenAddr,
+		clientInstanceID: clientInstanceID,
+	}
+	h.handshake(context.Background())
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /", h.page)
+	mux.HandleFunc("GET /api/health", h.health)
 	mux.HandleFunc("GET /api/sessions", h.listSessions)
 	mux.HandleFunc("POST /api/sessions", h.createSession)
 	mux.HandleFunc("GET /api/sessions/{id}", h.getSession)
 	mux.HandleFunc("POST /api/sessions/{id}/inputs", h.sendInput)
-	mux.HandleFunc("POST /api/creations/{id}/reconcile", h.reconcileCreation)
 	mux.HandleFunc("GET /api/lookup", h.lookup)
 	return h.wrap(mux), nil
 }
@@ -86,14 +124,55 @@ type handler struct {
 	sessions *client.SessionLifecycle
 	sender   *client.Sender
 
+	// listenAddr is the actual loopback listen address, or empty when the
+	// handler derives it from the request.
+	listenAddr string
+	// clientInstanceID is this host's non-secret instance id, reported by
+	// /api/health. It is generated at startup and never sent to the Agent.
+	clientInstanceID string
+
 	// mu serializes the read-modify-write of the session journal and the
 	// terminal transitions of one operation. The KV store has no compare-and-
 	// swap, so one local page at a time is the supported concurrency.
 	mu sync.Mutex
 }
 
-// wrap marks every answer as development-only and keeps it out of caches. It
-// turns a panic into a JSON 500 instead of dropping the connection.
+// handshake performs the one startup health probe and fixes the Agent instance
+// id. A failure leaves the id empty; a later business request fails closed and
+// a later health probe may complete the handshake.
+func (h *handler) handshake(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
+	health, err := h.host.Health(ctx)
+	if err != nil {
+		log.Printf("hostapi: Agent health probe failed, business requests fail closed until it succeeds")
+		return
+	}
+	if health.InstanceID != "" {
+		h.host.PinAgentInstance(health.InstanceID)
+	}
+}
+
+// ensureAgentInstance refuses to forward anything before the handshake fixed an
+// instance id. It retries only the read-only health probe, never a mutation.
+func (h *handler) ensureAgentInstance(ctx context.Context) bool {
+	if h.host.AgentInstance() != "" {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
+	health, err := h.host.Health(ctx)
+	if err != nil || health.InstanceID == "" {
+		return false
+	}
+	h.host.PinAgentInstance(health.InstanceID)
+	return true
+}
+
+// wrap marks every answer as development-only, checks the actual loopback Host
+// on every request, requires a same-origin Origin on every mutation, keeps
+// answers out of caches and turns a panic into a JSON 500 instead of dropping
+// the connection.
 func (h *handler) wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-VERA-Warning", warning)
@@ -102,18 +181,68 @@ func (h *handler) wrap(next http.Handler) http.Handler {
 		defer func() {
 			if rec := recover(); rec != nil {
 				log.Printf("hostapi: panic serving %s %s: %v", r.Method, r.URL.Path, rec)
-				writeError(w, http.StatusInternalServerError, "internal", "internal error")
+				// A panic may have happened after the request left the process,
+				// so it is an unknown outcome, never a 500 not-sent.
+				writeUnknown(w, http.StatusBadGateway, "commit", operationIdentity{Version: contractVersion, Scope: scopeLabel})
 			}
 		}()
+
+		allowed := h.allowedHost(r)
+		if allowed == "" || r.Host != allowed {
+			writeRefused(w, http.StatusBadRequest, "invalid", "host_not_allowed")
+			return
+		}
+		if isMutation(r.Method) && !sameOrigin(r, allowed) {
+			writeRefused(w, http.StatusForbidden, "denied", "origin_not_allowed")
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// allowedHost returns the actual listen address. The command passes it in; in
+// tests it is read from the request's local address, which is the same value
+// the server accepted the connection on.
+func (h *handler) allowedHost(r *http.Request) string {
+	if h.listenAddr != "" {
+		return h.listenAddr
+	}
+	if addr, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
+		return addr.String()
+	}
+	return ""
+}
+
+// isMutation reports whether a request can change local or Agent state.
+func isMutation(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	default:
+		return true
+	}
+}
+
+// sameOrigin checks that a mutation carries exactly one loopback Origin and,
+// when the browser supplies it, a same-origin or user-initiated Sec-Fetch-Site.
+// A duplicated Origin header is refused even when one copy matches: the header
+// must name one source, not a set to choose from.
+func sameOrigin(r *http.Request, allowedHost string) bool {
+	origins := r.Header.Values("Origin")
+	if len(origins) != 1 {
+		return false
+	}
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
+		return false
+	}
+	return origins[0] == "http://"+allowedHost
 }
 
 // page serves the one embedded page. Any other non-API path is a 404, so the
 // host does not expose files from the working directory.
 func (h *handler) page(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
-		writeError(w, http.StatusNotFound, "not_found", "only / is served")
+		writeRefused(w, http.StatusNotFound, "invalid", "not_found")
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -122,143 +251,319 @@ func (h *handler) page(w http.ResponseWriter, r *http.Request) {
 }
 
 type createRequest struct {
-	OperationID string `json:"operation_id"`
+	OperationID string `json:"operation_id,omitempty"`
 }
 
 type inputRequest struct {
-	OperationID  string `json:"operation_id"`
+	OperationID  string `json:"operation_id,omitempty"`
 	PremiseBasis string `json:"premise_basis,omitempty"`
-	ContentText  string `json:"content_text"`
+	ContentText  string `json:"content_text,omitempty"`
 }
 
-// creationResponse is the local answer to POST /api/sessions. State is the
-// authoritative outcome: "accepted" carries a session, "failed" is a definite
-// refusal and "unknown" means the session may or may not exist.
-type creationResponse struct {
-	OperationID string `json:"operation_id"`
-	State       string `json:"state"`
-	SessionID   string `json:"session_id,omitempty"`
-	CreatedAt   string `json:"created_at,omitempty"`
-	Replayed    bool   `json:"replayed,omitempty"`
-	LastError   string `json:"last_error,omitempty"`
-	Error       string `json:"error,omitempty"`
+// operationIdentity is the non-secret identity echoed by an unknown branch.
+type operationIdentity struct {
+	Version string `json:"version"`
+	Scope   string `json:"scope"`
+	Kind    string `json:"kind"`
+	ID      string `json:"id"`
 }
 
-// sessionView is one directory entry plus what this client knows locally.
+func newOperation(kind, id string) operationIdentity {
+	return operationIdentity{Version: contractVersion, Scope: scopeLabel, Kind: kind, ID: id}
+}
+
+// refusalResponse is the single refused branch of every L2 route.
+type refusalResponse struct {
+	Outcome string         `json:"outcome"`
+	Refusal client.Refusal `json:"refusal"`
+}
+
+// unknownResponse is the unknown branch of a mutation. Stage is commit or
+// preflight; it never carries a receipt.
+type unknownResponse struct {
+	Outcome   string            `json:"outcome"`
+	Stage     string            `json:"stage"`
+	Operation operationIdentity `json:"operation"`
+}
+
+// technicalUnknownResponse is the unknown branch for a call that failed after it
+// was sent (transport or a 5xx that is not a preflight storage answer). It has
+// no operation identity because the route may not own one (list/get).
+type technicalUnknownResponse struct {
+	Outcome    string `json:"outcome"`
+	Stage      string `json:"stage"`
+	ObservedAt string `json:"observed_at"`
+}
+
+// notSentResponse is the only answer that proves zero requests.
+type notSentResponse struct {
+	Outcome string `json:"outcome"`
+	Reason  string `json:"reason"`
+}
+
+// createResponse is the created or replayed branch of POST /api/sessions. The
+// receipt is the Agent's receipt verbatim, so it carries no local field.
+type createResponse struct {
+	Outcome string          `json:"outcome"`
+	Receipt json.RawMessage `json:"receipt"`
+}
+
+// sessionView is one directory entry: the Agent's session fact plus what this
+// client knows locally.
 type sessionView struct {
 	SessionID string     `json:"session_id"`
+	Title     string     `json:"title"`
 	CreatedAt string     `json:"created_at"`
-	Local     *localView `json:"local"`
-}
-
-// localView is the recovered local state of one session. Inputs is always a
-// list, so the page can tell "none known" from "not read".
-type localView struct {
-	CreateOperationID string               `json:"create_operation_id,omitempty"`
-	CreatedAt         string               `json:"created_at,omitempty"`
-	Inputs            []client.InputRecord `json:"inputs"`
-	Error             string               `json:"error,omitempty"`
-}
-
-type listResponse struct {
-	Sessions   []sessionView `json:"sessions"`
-	NextCursor string        `json:"next_cursor,omitempty"`
-	HasMore    bool          `json:"has_more"`
-	// Unresolved is read from the bounded local index, never guessed from the
-	// Agent list. It is always a list so an empty index is distinguishable from
-	// a failed read.
-	Unresolved      []client.CreationRecord `json:"unresolved_creations"`
-	UnresolvedError string                  `json:"unresolved_creations_error,omitempty"`
-}
-
-type sessionResponse struct {
-	State     string     `json:"state"`
-	SessionID string     `json:"session_id,omitempty"`
-	CreatedAt string     `json:"created_at,omitempty"`
-	Detail    string     `json:"detail,omitempty"`
 	Local     *localView `json:"local,omitempty"`
 }
 
+// localInputView is the contract's non-secret local input reference: identity
+// and state only.
+type localInputView struct {
+	OperationID string `json:"operation_id"`
+	State       string `json:"state"`
+}
+
+// localView is the contract's optional local association view. It holds only
+// the original creation identity, times and input states: no receipt body, no
+// content text and no secret.
+type localView struct {
+	CreateOperationID string           `json:"create_operation_id,omitempty"`
+	CreatedAt         string           `json:"created_at,omitempty"`
+	Inputs            []localInputView `json:"inputs"`
+	Error             string           `json:"error,omitempty"`
+}
+
+// unresolvedView is the bounded local index entry shown by the list. It holds
+// no receipt and no body.
+type unresolvedView struct {
+	OperationID string `json:"operation_id"`
+	State       string `json:"state"`
+	SessionID   string `json:"session_id,omitempty"`
+	Title       string `json:"title,omitempty"`
+	CreatedAt   string `json:"created_at,omitempty"`
+	LastError   string `json:"last_error,omitempty"`
+}
+
+type listResponse struct {
+	Outcome  string        `json:"outcome"`
+	Sessions []sessionView `json:"sessions"`
+	HasMore  bool          `json:"has_more"`
+	// NextCursor is present only when HasMore is true.
+	NextCursor string `json:"next_cursor,omitempty"`
+	// UnresolvedCreations is read from the bounded local index, never guessed
+	// from the Agent list. It is always a list so an empty index is
+	// distinguishable from a failed read.
+	UnresolvedCreations      []unresolvedView `json:"unresolved_creations"`
+	UnresolvedCreationsError string           `json:"unresolved_creations_error,omitempty"`
+}
+
+// getResponse is the found or gap branch of GET /api/sessions/{id}.
+type getResponse struct {
+	Outcome string          `json:"outcome"`
+	Session *sessionView    `json:"session,omitempty"`
+	Gap     *client.GapInfo `json:"gap,omitempty"`
+	Local   *localView      `json:"local,omitempty"`
+}
+
+// inputResponse is the accepted or replayed branch of an input admission.
 type inputResponse struct {
-	OperationID string          `json:"operation_id"`
-	State       string          `json:"state"`
-	Receipt     json.RawMessage `json:"receipt,omitempty"`
-	LastError   string          `json:"last_error,omitempty"`
-	Detail      string          `json:"detail,omitempty"`
-	Error       string          `json:"error,omitempty"`
+	Outcome string          `json:"outcome"`
+	Receipt json.RawMessage `json:"receipt"`
 }
 
+// lookupResponse is the found or gap branch of GET /api/lookup.
 type lookupResponse struct {
-	Kind    string              `json:"kind"`
-	Outcome string              `json:"outcome"`
-	Receipt json.RawMessage     `json:"receipt,omitempty"`
-	Session *client.SessionInfo `json:"session,omitempty"`
-	Gap     string              `json:"gap,omitempty"`
-	Refusal string              `json:"refusal,omitempty"`
-	Detail  string              `json:"detail,omitempty"`
+	Outcome string          `json:"outcome"`
+	Kind    string          `json:"kind,omitempty"`
+	Finding json.RawMessage `json:"finding,omitempty"`
+	Gap     *client.GapInfo `json:"gap,omitempty"`
 }
 
-// createSession stores the creation identity, forwards it, and returns the
-// durable state. Reusing the operation id is safe: the client never issues a
-// second creation request for an identity it has already marked as sent.
+// lookupUnknownResponse is the technical-failure branch of GET /api/lookup.
+// The contract carries stage and observed_at at the top level, next to outcome
+// and kind, not inside a nested object.
+type lookupUnknownResponse struct {
+	Outcome    string `json:"outcome"`
+	Kind       string `json:"kind,omitempty"`
+	Stage      string `json:"stage"`
+	ObservedAt string `json:"observed_at"`
+}
+
+// healthResponse is GET /api/health. agent is omitted when the Agent cannot be
+// reached, and agent_error then says unreachable.
+type healthResponse struct {
+	Status           string           `json:"status"`
+	ClientInstanceID string           `json:"client_instance_id"`
+	DevelopmentOnly  bool             `json:"development_only"`
+	ContractVersion  string           `json:"contract_version"`
+	Agent            *agentHealthView `json:"agent,omitempty"`
+	AgentError       string           `json:"agent_error"`
+}
+
+type agentHealthView struct {
+	Status          string `json:"status"`
+	InstanceID      string `json:"instance_id"`
+	SchemaVersion   int    `json:"schema_version"`
+	ContractVersion string `json:"contract_version"`
+	ModelCalls      int64  `json:"model_calls"`
+	ToolCalls       int64  `json:"tool_calls"`
+}
+
+// health reports this host and one live Agent probe. It never blocks startup and
+// never has a business side effect.
+func (h *handler) health(w http.ResponseWriter, r *http.Request) {
+	resp := healthResponse{
+		Status:           "degraded",
+		ClientInstanceID: h.clientInstanceID,
+		DevelopmentOnly:  true,
+		ContractVersion:  contractVersion,
+		AgentError:       "unreachable",
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), handshakeTimeout)
+	defer cancel()
+	agent, err := h.host.Health(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	if h.host.AgentInstance() == "" && agent.InstanceID != "" {
+		// A health probe is the only read-only place a missing startup
+		// handshake may be completed.
+		h.host.PinAgentInstance(agent.InstanceID)
+	}
+	status := agent.Status
+	if status == "" {
+		status = "ok"
+	}
+	resp.Agent = &agentHealthView{
+		Status:          status,
+		InstanceID:      agent.InstanceID,
+		SchemaVersion:   agent.SchemaVersion,
+		ContractVersion: agent.ContractVersion,
+		ModelCalls:      agent.ModelCalls,
+		ToolCalls:       agent.ToolCalls,
+	}
+	resp.AgentError = ""
+	if status != "ok" {
+		resp.Status = "degraded"
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	resp.Status = "ok"
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// createSession stores the creation identity, forwards it, and answers with the
+// contract's created/replayed/refused/not-sent/unknown branch.
 func (h *handler) createSession(w http.ResponseWriter, r *http.Request) {
+	if rejectSelfAssertedQuery(w, r) {
+		return
+	}
 	var req createRequest
 	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_json")
 		return
 	}
 	operationID := strings.TrimSpace(req.OperationID)
 	if operationID == "" {
 		id, err := newOperationID()
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "internal", "cannot generate an operation id")
+			writeNotSent(w, "association_not_durable")
 			return
 		}
 		operationID = id
 	}
+	if !validLabel(operationID) {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_operation_id")
+		return
+	}
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if !h.ensureAgentInstance(r.Context()) {
+		writeRefused(w, http.StatusBadGateway, "unavailable", "agent_instance_not_pinned")
+		return
+	}
 	rec, err := h.sessions.Create(r.Context(), operationID)
-	resp := creationResponse{OperationID: operationID, State: string(rec.State), SessionID: rec.SessionID, LastError: rec.LastError}
-	if err != nil {
-		resp.Error = err.Error()
-		if rec.State != client.StateAccepted {
-			// No request was issued, or the outcome could not be recorded. An
-			// index failure on a pending/empty record proves zero sends; a
-			// sent/unknown record keeps its honest state.
-			if errors.Is(err, client.ErrCreationIndexFull) && (rec.State == "" || rec.State == client.StatePending) {
-				resp.State = "not-sent"
-				writeJSON(w, http.StatusInsufficientStorage, resp)
-				return
-			}
-			if rec.State == "" || rec.State == client.StatePending {
-				resp.State = "not-sent"
-			}
-			writeJSON(w, http.StatusInternalServerError, resp)
-			return
+	h.writeCreation(w, rec, err)
+}
+
+// writeCreation maps one durable creation record to the L2 branches.
+func (h *handler) writeCreation(w http.ResponseWriter, rec client.CreationRecord, err error) {
+	if errors.Is(err, client.ErrCreationNotSent) {
+		reason := "association_not_durable"
+		if errors.Is(err, client.ErrCreationIndexFull) {
+			reason = "creation_index_full"
 		}
+		writeNotSent(w, reason)
+		return
 	}
 	switch rec.State {
 	case client.StateAccepted:
-		writeJSON(w, http.StatusOK, resp)
+		if len(rec.Receipt) == 0 {
+			// An accepted identity without a stored receipt cannot answer the
+			// contract's replayed branch honestly.
+			writeUnknown(w, http.StatusAccepted, "commit", newOperation("session-create", rec.OperationID))
+			return
+		}
+		status, outcome := http.StatusCreated, "created"
+		if rec.Replayed {
+			status, outcome = http.StatusOK, "replayed"
+		}
+		writeJSON(w, status, createResponse{Outcome: outcome, Receipt: rec.Receipt})
 	case client.StateFailed:
-		writeJSON(w, http.StatusConflict, resp)
+		h.writeCreationRefusal(w, rec)
 	default:
-		// 202 is not success: the body state is "unknown" and the page must
-		// reconcile the same identity rather than create a new one.
-		writeJSON(w, http.StatusAccepted, resp)
+		if rec.State == "" || rec.State == client.StatePending {
+			// A pending record without a sent marker proves zero requests, even
+			// when a later local write failed.
+			writeNotSent(w, "association_not_durable")
+			return
+		}
+		if rec.State == client.StateSent {
+			// The record was marked sent but this call did not reach the Agent
+			// (a local index write failed), so the commit is simply unknown; it
+			// would be misleading to report the Agent as unreachable.
+			writeUnknown(w, http.StatusAccepted, "commit", newOperation("session-create", rec.OperationID))
+			return
+		}
+		switch rec.UnknownStage {
+		case "preflight", "storage":
+			writeTechnicalUnknown(w, http.StatusServiceUnavailable, "storage")
+		case "commit":
+			writeUnknown(w, http.StatusAccepted, "commit", newOperation("session-create", rec.OperationID))
+		default:
+			writeTechnicalUnknown(w, http.StatusBadGateway, "agent-unreachable")
+		}
 	}
+}
+
+// writeCreationRefusal maps a definite creation refusal, keeping the Agent's
+// reason and mapping an instance mismatch to the fail-closed 502.
+func (h *handler) writeCreationRefusal(w http.ResponseWriter, rec client.CreationRecord) {
+	refusal := &client.Refusal{Code: rec.RefusalCode, Reason: rec.RefusalReason}
+	if client.AgentInstanceMismatch(refusal) {
+		writeRefused(w, http.StatusBadGateway, "unavailable", "agent_instance_changed")
+		return
+	}
+	if refusal.Code == "" {
+		refusal.Code = "invalid"
+	}
+	writeRefused(w, refusalStatus(refusal.Code), refusal.Code, refusal.Reason)
 }
 
 // listSessions forwards one bounded Agent page and merges only the local state
 // of those session ids. It never scans the client store.
 func (h *handler) listSessions(w http.ResponseWriter, r *http.Request) {
+	if rejectSelfAssertedQuery(w, r) {
+		return
+	}
 	limit := 0
 	if raw := r.URL.Query().Get("limit"); raw != "" {
 		n, err := strconv.Atoi(raw)
 		if err != nil || n < 1 || n > 200 {
-			writeError(w, http.StatusBadRequest, "invalid_request", "limit must be an integer in [1,200]")
+			writeRefused(w, http.StatusBadRequest, "invalid", "invalid_limit")
 			return
 		}
 		limit = n
@@ -266,105 +571,175 @@ func (h *handler) listSessions(w http.ResponseWriter, r *http.Request) {
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if !h.ensureAgentInstance(r.Context()) {
+		writeRefused(w, http.StatusBadGateway, "unavailable", "agent_instance_not_pinned")
+		return
+	}
 	result, err := h.host.ListSessions(r.Context(), limit, r.URL.Query().Get("cursor"))
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "agent_unreachable", err.Error())
+		writeTechnicalUnknown(w, http.StatusBadGateway, "agent-unreachable")
 		return
 	}
-	if result.Kind != client.SessionListOK {
-		detail := result.Detail
-		if result.Refusal != "" {
-			detail = "refused: " + result.Refusal
+	out := listResponse{Outcome: "listed", Sessions: []sessionView{}, UnresolvedCreations: []unresolvedView{}}
+	switch result.Kind {
+	case client.SessionListOK:
+	case client.SessionListRefused:
+		if client.AgentInstanceMismatch(result.Refusal) {
+			writeRefused(w, http.StatusBadGateway, "unavailable", "agent_instance_changed")
+			return
 		}
-		writeJSON(w, http.StatusBadGateway, sessionResponse{State: "indeterminate", Detail: detail})
+		code, reason := "unavailable", ""
+		if result.Refusal != nil {
+			if result.Refusal.Code != "" {
+				code = result.Refusal.Code
+			}
+			reason = result.Refusal.Reason
+		}
+		writeRefused(w, refusalStatus(code), code, reason)
+		return
+	default:
+		writeTechnicalUnknown(w, http.StatusBadGateway, "agent-unreachable")
 		return
 	}
-	out := listResponse{Sessions: make([]sessionView, 0, len(result.Page.Sessions)), NextCursor: result.Page.NextCursor, HasMore: result.Page.HasMore}
+
+	out.Sessions = make([]sessionView, 0, len(result.Page.Sessions))
 	for _, s := range result.Page.Sessions {
-		out.Sessions = append(out.Sessions, sessionView{SessionID: s.SessionID, CreatedAt: s.CreatedAt, Local: h.localView(s.SessionID)})
+		out.Sessions = append(out.Sessions, sessionView{
+			SessionID: s.SessionID,
+			Title:     s.Title,
+			CreatedAt: s.CreatedAt,
+			Local:     h.localView(s.SessionID),
+		})
+	}
+	out.HasMore = result.Page.HasMore
+	if result.Page.HasMore {
+		out.NextCursor = result.Page.NextCursor
 	}
 	unresolved, unresolvedErr := h.sessions.Unresolved()
 	if unresolvedErr != nil {
-		out.UnresolvedError = unresolvedErr.Error()
+		out.UnresolvedCreationsError = client.OneLine(unresolvedErr.Error())
+	} else {
+		out.UnresolvedCreations = make([]unresolvedView, 0, len(unresolved))
+		for _, rec := range unresolved {
+			out.UnresolvedCreations = append(out.UnresolvedCreations, unresolvedView{
+				OperationID: rec.OperationID,
+				State:       string(rec.State),
+				SessionID:   rec.SessionID,
+				Title:       rec.Title,
+				CreatedAt:   rec.CreatedAt,
+				LastError:   rec.LastError,
+			})
+		}
 	}
-	if unresolved == nil {
-		unresolved = []client.CreationRecord{}
-	}
-	out.Unresolved = unresolved
 	writeJSON(w, http.StatusOK, out)
 }
 
-// getSession reads one session from the Agent and returns the recovered local
-// state even when the Agent reports a gap: the gap and local facts are both
-// shown, not merged into a false success.
+// getSession reads one session from the Agent and answers the contract's found
+// or gap branch. A selection/refresh never creates a session.
 func (h *handler) getSession(w http.ResponseWriter, r *http.Request) {
 	sessionID := r.PathValue("id")
+	if !validSessionSegment(sessionID) {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_session_id")
+		return
+	}
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	result, err := h.host.GetSession(r.Context(), sessionID)
-	if err != nil {
-		writeJSON(w, http.StatusBadGateway, sessionResponse{State: "indeterminate", Detail: err.Error(), Local: h.localView(sessionID)})
+	if !h.ensureAgentInstance(r.Context()) {
+		writeRefused(w, http.StatusBadGateway, "unavailable", "agent_instance_not_pinned")
 		return
 	}
-	local := h.localView(sessionID)
+	result, err := h.host.GetSession(r.Context(), sessionID)
+	if err != nil {
+		writeTechnicalUnknown(w, http.StatusBadGateway, "agent-unreachable")
+		return
+	}
 	switch result.Kind {
 	case client.SessionReadFound:
-		writeJSON(w, http.StatusOK, sessionResponse{State: "found", SessionID: result.Session.SessionID, CreatedAt: result.Session.CreatedAt, Local: local})
+		writeJSON(w, http.StatusOK, getResponse{
+			Outcome: "found",
+			Session: &sessionView{SessionID: result.Session.SessionID, Title: result.Session.Title, CreatedAt: result.Session.CreatedAt},
+			Local:   h.localView(sessionID),
+		})
 	case client.SessionReadGap:
-		writeJSON(w, http.StatusNotFound, sessionResponse{State: "gap", Detail: result.Gap, Local: local})
+		writeJSON(w, http.StatusOK, getResponse{Outcome: "gap", Gap: result.Gap})
 	case client.SessionReadRefused:
-		writeJSON(w, http.StatusForbidden, sessionResponse{State: "refused", Detail: result.Refusal, Local: local})
+		if client.AgentInstanceMismatch(result.Refusal) {
+			writeRefused(w, http.StatusBadGateway, "unavailable", "agent_instance_changed")
+			return
+		}
+		code := "denied"
+		reason := ""
+		if result.Refusal != nil {
+			if result.Refusal.Code != "" {
+				code = result.Refusal.Code
+			}
+			reason = result.Refusal.Reason
+		}
+		writeRefused(w, refusalStatus(code), code, reason)
 	default:
-		writeJSON(w, http.StatusBadGateway, sessionResponse{State: "indeterminate", Detail: result.Detail, Local: local})
+		writeTechnicalUnknown(w, http.StatusBadGateway, "agent-unreachable")
 	}
 }
 
-// sendInput records the input operation in the session index before the
-// existing Sender stores and sends it. The Sender owns the association state
-// machine; this handler only mirrors its terminal state into the index.
+// sendInput stores the local association before sending and answers the
+// contract's accepted, replayed, conflict, refused, not-sent or unknown branch.
 func (h *handler) sendInput(w http.ResponseWriter, r *http.Request) {
+	if rejectSelfAssertedQuery(w, r) {
+		return
+	}
 	sessionID := r.PathValue("id")
+	if !validSessionSegment(sessionID) {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_session_id")
+		return
+	}
 	var req inputRequest
 	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_json")
 		return
 	}
 	operationID := strings.TrimSpace(req.OperationID)
 	if operationID == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "operation_id is required; a generated id could not be reconciled after a reload")
+		writeRefused(w, http.StatusBadRequest, "invalid", "missing_field")
+		return
+	}
+	if !validLabel(operationID) {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_operation_id")
 		return
 	}
 	if req.ContentText == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "content_text is required")
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_content")
 		return
 	}
 	premiseBasis := req.PremiseBasis
 	if premiseBasis == "" {
 		premiseBasis = devPremiseBasis
 	}
-
-	if !validSessionSegment(sessionID) {
-		writeError(w, http.StatusBadRequest, "invalid_request", "session id must be one path segment")
+	if !validLabel(premiseBasis) {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_premise")
 		return
 	}
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if !h.ensureAgentInstance(r.Context()) {
+		writeRefused(w, http.StatusBadGateway, "unavailable", "agent_instance_not_pinned")
+		return
+	}
 
 	// Refuse an operation already bound to another session before writing a
-	// pending entry into this session's index. The single-host lock and h.mu make
-	// this pre-check reliable; the post-Send check below remains as a guard.
+	// pending entry into this session's index.
 	if existing, found, err := h.sender.Association(operationID); err != nil {
-		writeError(w, http.StatusInternalServerError, "local_state_unreadable", err.Error()+"; no request was issued")
+		writeNotSent(w, "association_unreadable")
 		return
 	} else if found && existing.SessionID != "" && existing.SessionID != sessionID {
-		writeError(w, http.StatusConflict, "association_conflict", "this operation id belongs to another session")
+		writeRefused(w, http.StatusConflict, "conflict", "target_mismatch")
 		return
 	}
 
 	if _, err := h.journal.NoteInput(sessionID, operationID, client.StatePending, ""); err != nil {
-		writeError(w, http.StatusInternalServerError, "local_state_not_durable", err.Error()+"; no request was issued")
+		// The pending index entry could not be made durable, so nothing was sent.
+		writeNotSent(w, "association_not_durable")
 		return
 	}
 
@@ -376,130 +751,140 @@ func (h *handler) sendInput(w http.ResponseWriter, r *http.Request) {
 		PremiseBasis: premiseBasis,
 		ContentText:  req.ContentText,
 	})
-	if sendErr != nil && assoc.SessionID != "" && assoc.SessionID != sessionID {
-		writeError(w, http.StatusConflict, "association_conflict", "this operation id belongs to another session")
+	if errors.Is(sendErr, client.ErrAssociationConflict) {
+		reason := "content_mismatch"
+		var conflict *client.AssociationConflictError
+		if errors.As(sendErr, &conflict) && conflict.Reason != "" {
+			reason = conflict.Reason
+		}
+		writeRefused(w, http.StatusConflict, "conflict", reason)
 		return
-	}
-
-	resp := inputResponse{OperationID: operationID, State: string(assoc.State), Receipt: assoc.Receipt, LastError: assoc.LastError}
-	if sendErr != nil {
-		resp.Error = sendErr.Error()
 	}
 	if errors.Is(sendErr, client.ErrNotSent) {
-		// The sender proved zero sends, even when a pending record exists.
-		resp.State = "not-sent"
-		writeJSON(w, http.StatusInternalServerError, resp)
-		return
-	}
-	if assoc.State == "" {
-		resp.State = "not-sent"
-		writeJSON(w, http.StatusInternalServerError, resp)
-		return
-	}
-	if _, err := h.journal.NoteInput(sessionID, operationID, assoc.State, assoc.LastError); err != nil {
-		resp.Error = "local state not recorded: " + err.Error()
-		writeJSON(w, http.StatusInternalServerError, resp)
+		writeNotSent(w, "association_not_durable")
 		return
 	}
 
-	switch {
-	case assoc.State == client.StateAccepted:
-		writeJSON(w, http.StatusOK, resp)
-	case assoc.State == client.StateFailed:
-		writeJSON(w, http.StatusConflict, resp)
-	default:
-		writeJSON(w, http.StatusAccepted, resp)
-	}
-}
-
-// reconcileCreation recovers one unresolved creation by its original identity.
-// It never posts a creation request: the lifecycle method only performs the
-// creation-identity lookup, so this route cannot create a second session.
-func (h *handler) reconcileCreation(w http.ResponseWriter, r *http.Request) {
-	operationID := strings.TrimSpace(r.PathValue("id"))
-	if operationID == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "operation id is required")
-		return
-	}
-
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	rec, err := h.sessions.Reconcile(r.Context(), operationID)
-	resp := creationResponse{OperationID: operationID, State: string(rec.State), SessionID: rec.SessionID, CreatedAt: rec.CreatedAt, LastError: rec.LastError}
-	if err != nil {
-		resp.Error = err.Error()
-		if errors.Is(err, client.ErrNoCreationRecord) {
-			writeJSON(w, http.StatusNotFound, resp)
+	switch assoc.State {
+	case client.StateAccepted:
+		_, _ = h.journal.NoteInput(sessionID, operationID, client.StateAccepted, "")
+		if len(assoc.Receipt) == 0 {
+			writeUnknown(w, http.StatusAccepted, "commit", newOperation("session-input", operationID))
 			return
 		}
-		if rec.State == "" || rec.State == client.StatePending {
-			resp.State = "not-sent"
+		outcome := "accepted"
+		if assoc.Replayed {
+			outcome = "replayed"
 		}
-		writeJSON(w, http.StatusInternalServerError, resp)
-		return
-	}
-	switch rec.State {
-	case client.StateAccepted:
-		writeJSON(w, http.StatusOK, resp)
+		writeJSON(w, http.StatusOK, inputResponse{Outcome: outcome, Receipt: assoc.Receipt})
 	case client.StateFailed:
-		writeJSON(w, http.StatusConflict, resp)
+		_, _ = h.journal.NoteInput(sessionID, operationID, client.StateFailed, assoc.LastError)
+		refusal := &client.Refusal{Code: assoc.RefusalCode, Reason: assoc.RefusalReason}
+		if client.AgentInstanceMismatch(refusal) {
+			writeRefused(w, http.StatusBadGateway, "unavailable", "agent_instance_changed")
+			return
+		}
+		if refusal.Code == "" {
+			refusal.Code = "invalid"
+		}
+		writeRefused(w, refusalStatus(refusal.Code), refusal.Code, refusal.Reason)
 	default:
-		writeJSON(w, http.StatusAccepted, resp)
+		_, _ = h.journal.NoteInput(sessionID, operationID, client.StateUnknown, assoc.LastError)
+		// A storage/preflight unknown proves the Agent did not write the input;
+		// an explicit commit unknown stays 202; anything else is a transport or
+		// unreadable call and is reported as agent-unreachable.
+		switch assoc.UnknownStage {
+		case "preflight", "storage":
+			writeTechnicalUnknown(w, http.StatusServiceUnavailable, "storage")
+		case "commit":
+			writeUnknown(w, http.StatusAccepted, "commit", newOperation("session-input", operationID))
+		default:
+			writeTechnicalUnknown(w, http.StatusBadGateway, "agent-unreachable")
+		}
 	}
 }
 
 // lookup forwards one original-identity lookup. It is read-only on both sides:
 // it never creates a session and never resends an input.
 func (h *handler) lookup(w http.ResponseWriter, r *http.Request) {
+	if rejectSelfAssertedQuery(w, r) {
+		return
+	}
 	kind := r.URL.Query().Get("kind")
 	operationID := strings.TrimSpace(r.URL.Query().Get("id"))
 	if kind == "" || operationID == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "kind and id are required")
+		writeRefused(w, http.StatusBadRequest, "invalid", "missing_field")
+		return
+	}
+	if kind != "session-input" && kind != "session-create" {
+		writeRefused(w, http.StatusUnprocessableEntity, "unsupported", "unsupported_kind")
 		return
 	}
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	switch kind {
-	case "session-input":
+	if !h.ensureAgentInstance(r.Context()) {
+		writeRefused(w, http.StatusBadGateway, "unavailable", "agent_instance_not_pinned")
+		return
+	}
+
+	if kind == "session-input" {
 		result, err := h.host.Lookup(r.Context(), operationID)
 		if err != nil {
-			writeError(w, http.StatusBadGateway, "agent_unreachable", err.Error())
+			writeLookupUnknown(w, kind, "agent-unreachable")
 			return
 		}
-		resp := lookupResponse{Kind: kind}
 		switch result.Kind {
 		case client.LookupFound:
-			resp.Outcome, resp.Receipt = "found", result.Receipt
+			writeJSON(w, http.StatusOK, lookupResponse{Outcome: "found", Kind: kind, Finding: result.Finding})
 		case client.LookupGap:
-			resp.Outcome, resp.Gap = "gap", result.Gap
+			writeJSON(w, http.StatusOK, lookupResponse{Outcome: "gap", Kind: kind, Gap: result.Gap})
 		case client.LookupRefused:
-			resp.Outcome, resp.Refusal = "refused", result.Refusal
+			h.writeLookupRefusal(w, result.Refusal)
 		default:
-			resp.Outcome, resp.Detail = "indeterminate", result.Detail
+			writeLookupUnknown(w, kind, lookupUnknownStageOf(result.UnknownStage))
 		}
-		writeJSON(w, http.StatusOK, resp)
-	case "session-create":
-		result, err := h.host.LookupSessionCreation(r.Context(), operationID)
-		if err != nil {
-			writeError(w, http.StatusBadGateway, "agent_unreachable", err.Error())
-			return
-		}
-		resp := lookupResponse{Kind: kind}
-		switch result.Kind {
-		case client.SessionReadFound:
-			resp.Outcome, resp.Session = "found", &result.Session
-		case client.SessionReadGap:
-			resp.Outcome, resp.Gap = "gap", result.Gap
-		case client.SessionReadRefused:
-			resp.Outcome, resp.Refusal = "refused", result.Refusal
-		default:
-			resp.Outcome, resp.Detail = "indeterminate", result.Detail
-		}
-		writeJSON(w, http.StatusOK, resp)
-	default:
-		writeError(w, http.StatusBadRequest, "unsupported_kind", "kind must be session-input or session-create")
+		return
 	}
+
+	result, err := h.host.LookupSessionCreation(r.Context(), operationID)
+	if err != nil {
+		writeLookupUnknown(w, kind, "agent-unreachable")
+		return
+	}
+	switch result.Kind {
+	case client.SessionReadFound:
+		writeJSON(w, http.StatusOK, lookupResponse{Outcome: "found", Kind: kind, Finding: result.Finding})
+	case client.SessionReadGap:
+		writeJSON(w, http.StatusOK, lookupResponse{Outcome: "gap", Kind: kind, Gap: result.Gap})
+	case client.SessionReadRefused:
+		h.writeLookupRefusal(w, result.Refusal)
+	default:
+		writeLookupUnknown(w, kind, lookupUnknownStageOf(result.UnknownStage))
+	}
+}
+
+// writeLookupRefusal maps a lookup refusal. An instance mismatch is the L2
+// fail-closed 502; everything else keeps its closed code and status.
+func (h *handler) writeLookupRefusal(w http.ResponseWriter, refusal *client.Refusal) {
+	if client.AgentInstanceMismatch(refusal) {
+		writeRefused(w, http.StatusBadGateway, "unavailable", "agent_instance_changed")
+		return
+	}
+	if refusal == nil || refusal.Code == "" {
+		writeRefused(w, http.StatusBadGateway, "unavailable", "agent_unreachable")
+		return
+	}
+	writeRefused(w, refusalStatus(refusal.Code), refusal.Code, refusal.Reason)
+}
+
+// lookupUnknownStageOf narrows an Agent stage to the two lookup stages the L2
+// contract allows.
+func lookupUnknownStageOf(stage string) string {
+	if stage == "storage" {
+		return "storage"
+	}
+	return "agent-unreachable"
 }
 
 // localView reads the deterministic state:v1:<session_id> key. A read failure
@@ -507,16 +892,46 @@ func (h *handler) lookup(w http.ResponseWriter, r *http.Request) {
 func (h *handler) localView(sessionID string) *localView {
 	st, found, err := h.journal.LoadSession(sessionID)
 	if err != nil {
-		return &localView{Inputs: []client.InputRecord{}, Error: err.Error()}
+		return &localView{Inputs: []localInputView{}, Error: client.OneLine(err.Error())}
 	}
 	if !found {
 		return nil
 	}
-	inputs := st.Inputs
-	if inputs == nil {
-		inputs = []client.InputRecord{}
+	inputs := make([]localInputView, 0, len(st.Inputs))
+	for _, in := range st.Inputs {
+		inputs = append(inputs, localInputView{OperationID: in.OperationID, State: string(in.State)})
 	}
 	return &localView{CreateOperationID: st.CreateOperationID, CreatedAt: st.CreatedAt, Inputs: inputs}
+}
+
+// rejectSelfAssertedQuery refuses a request that tries to supply a value the
+// server must derive from a trusted source.
+func rejectSelfAssertedQuery(w http.ResponseWriter, r *http.Request) bool {
+	for _, key := range []string{"scope", "role", "access", "approved"} {
+		if r.URL.Query().Has(key) {
+			writeRefused(w, http.StatusBadRequest, "invalid", "unknown_field")
+			return true
+		}
+	}
+	return false
+}
+
+// refusalStatus maps a closed refusal code to the contract's status class.
+func refusalStatus(code string) int {
+	switch code {
+	case "invalid":
+		return http.StatusBadRequest
+	case "denied":
+		return http.StatusForbidden
+	case "conflict":
+		return http.StatusConflict
+	case "unsupported":
+		return http.StatusUnprocessableEntity
+	case "unavailable":
+		return http.StatusBadGateway
+	default:
+		return http.StatusBadRequest
+	}
 }
 
 // validSessionSegment rejects a session id that could change a request target
@@ -525,7 +940,24 @@ func validSessionSegment(id string) bool {
 	if id == "" || id == "." || id == ".." {
 		return false
 	}
-	return !strings.ContainsAny(id, "/\\") && strings.IndexFunc(id, unicode.IsControl) < 0
+	return len(id) <= maxLabelBytes && !strings.ContainsAny(id, "/\\") && strings.IndexFunc(id, unicode.IsControl) < 0
+}
+
+// validLabel reports whether a non-secret label may become part of a store key
+// or an association. It is the same 200-byte, control-free bound the store
+// layer uses, checked here so an unusable request is a 400 instead of a local
+// persistence failure.
+func validLabel(value string) bool {
+	return value != "" && len(value) <= maxLabelBytes && strings.IndexFunc(value, unicode.IsControl) < 0
+}
+
+// newClientInstanceID returns a random non-secret instance id for this host.
+func newClientInstanceID() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("hostapi: generate client instance id: %w", err)
+	}
+	return "client-" + hex.EncodeToString(b[:]), nil
 }
 
 // newOperationID returns a random UUIDv4-shaped operation id. It is used only
@@ -559,6 +991,68 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func writeError(w http.ResponseWriter, status int, code, detail string) {
-	writeJSON(w, status, map[string]string{"state": "error", "error": code, "detail": detail})
+// writeRefused writes the single refused branch. reason may be empty. Both
+// labels are bounded and flattened: a legacy stored refusal cannot echo an
+// unbounded upstream line.
+func writeRefused(w http.ResponseWriter, status int, code, reason string) {
+	writeJSON(w, status, refusalResponse{Outcome: "refused", Refusal: client.Refusal{
+		Code:   client.OneLine(code),
+		Reason: client.OneLine(reason),
+	}})
+}
+
+// writeNotSent writes the only branch that proves zero Agent requests. reason
+// distinguishes the local failure: association_not_durable,
+// association_unreadable or creation_index_full.
+func writeNotSent(w http.ResponseWriter, reason string) {
+	writeJSON(w, http.StatusInternalServerError, notSentResponse{Outcome: "not-sent", Reason: reason})
+}
+
+// writeUnknown writes the unknown branch of a mutation.
+func writeUnknown(w http.ResponseWriter, status int, stage string, operation operationIdentity) {
+	writeJSON(w, status, unknownResponse{Outcome: "unknown", Stage: stage, Operation: operation})
+}
+
+// writeTechnicalUnknown writes the unknown branch of a call that failed after it
+// was sent. It carries the stage and observation time only.
+func writeTechnicalUnknown(w http.ResponseWriter, status int, stage string) {
+	writeJSON(w, status, technicalUnknownResponse{Outcome: "unknown", Stage: stage, ObservedAt: timestampNow()})
+}
+
+// writeLookupUnknown writes the unknown branch of a lookup. A storage failure
+// answers 503; anything else is the 502 agent-unreachable case.
+func writeLookupUnknown(w http.ResponseWriter, kind, stage string) {
+	status := http.StatusBadGateway
+	if stage == "storage" {
+		status = http.StatusServiceUnavailable
+	}
+	writeJSON(w, status, lookupUnknownResponse{
+		Outcome:    "unknown",
+		Kind:       kind,
+		Stage:      stage,
+		ObservedAt: timestampNow(),
+	})
+}
+
+// timestampNow renders the observation time of a technical failure.
+func timestampNow() string {
+	return time.Now().UTC().Format(time.RFC3339Nano)
+}
+
+// validateLoopbackListenAddr rejects a ListenAddr that is not an explicit
+// 127.0.0.1 host with a valid port. The command also validates its listener;
+// this check keeps a directly constructed handler honest.
+func validateLoopbackListenAddr(addr string) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("hostapi: invalid listen address %q: %w", addr, err)
+	}
+	if host != "127.0.0.1" {
+		return fmt.Errorf("hostapi: listen address must be 127.0.0.1, got %q", host)
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 0 || n > 65535 {
+		return fmt.Errorf("hostapi: invalid listen port %q", port)
+	}
+	return nil
 }

@@ -7,17 +7,17 @@
   format/version validation and transactional writes.
 - Added the thin store-before-send layer: typed `assoc:v1:` records, a closed
   pending/sent/accepted/failed/unknown state set, a loopback-only HTTP client for
-  the two routes it uses, and identity lookup instead of blind resend when the
+  the Agent routes it uses, and identity lookup instead of blind resend when the
   result is unknown.
 - Split "definitely refused" from "outcome unknown" by the closed tables: 429
   `capacity_denied`/`resource_denied` is a terminal denial, while 503/504,
   `unavailable` and any unclassifiable answer make the association unknown and
   keep it reconcilable. The association also records the non-secret target agent
   and scope, and `last_error` is bounded to one line on every branch.
-- Classify by status class instead of a body word list: any 4xx (including the
-  development host's `400 invalid_request`) is a definite refusal with no lookup,
-  409 needs its closed conflict reason, 429 is always final, and 5xx stays
-  unknown and reconcilable.
+- Classify by status class instead of a body word list: any 4xx (including a
+  `400 invalid`) is a definite refusal with no lookup, a `409` is the
+  same-identity conflict with its closed reason, 429 is always final, and 5xx
+  stays unknown and reconcilable.
 - 408 Request Timeout and 499 are excluded from that refusal class: both can
   arrive after the request was received, so they become unknown and are
   reconciled by one identity lookup instead of being called failed.
@@ -31,8 +31,8 @@
   new ones; no schema change and no store enumeration.
 - Added one bounded `index:v1:create:unresolved` key for discoveries the browser
   lost. The creation record and index are written before the request (index
-  failure sends nothing), a full index refuses new creations with `507` instead
-  of evicting, creation/index read-modify-write is serialized, and terminal
-  records free their slot. The page lists unresolved operations and recovers
-  them through `POST /api/creations/{id}/reconcile`, which only looks up the
-  original identity and never resends a creation.
+  failure sends nothing), a full index refuses new creations with
+  `500 not-sent`/`creation_index_full` instead of evicting, creation/index
+  read-modify-write is serialized, and terminal records free their slot. The page
+  lists unresolved operations and looks them up through the read-only
+  `GET /api/lookup?kind=session-create`, which never resends a creation.
