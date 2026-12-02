@@ -4,10 +4,13 @@ User-facing client and local-host scaffold.
 
 ## Status
 
-Local Go bootstrap, the SQLite-backed client store, and a thin store-before-send
-layer for session inputs. No service, authorization, UI, real model or
-production endpoint is implemented. The public/private release boundary must be
-confirmed before pushing further internal contracts.
+The SQLite-backed client store, a thin store-before-send layer for session
+inputs, a bounded local index for unresolved session creations, and a
+**development-only, unauthenticated, unisolated** local web host
+(`cmd/vera-client-host`) that serves one page and a same-origin JSON API on
+loopback. No production service, authorization, real model or production
+endpoint is implemented. The public/private release boundary must be confirmed
+before pushing further internal contracts.
 
 ## Requirements and checks
 
@@ -41,8 +44,14 @@ cached afterwards). `scripts/check.sh` runs gofmt, vet, test and build.
 
 ## Package layout
 
-- Root library package only: it provides the local client store and the thin send
-  layer. Executable/service design belongs to implementation work.
+- Root library package: the local client store, the thin send layer, and the
+  session-directory and creation-journal extension used by the local host.
+- `cmd/vera-client-host/`: the development-only local web host.
+- `internal/hostapi/`: the page/API handler, session forwarding and local state
+  merge.
+- `web/`: the one embedded page (plain HTML, CSS and browser JavaScript).
+- `scripts/check.sh`: gofmt, vet, test and build with `GOWORK=off` and
+  `GOTOOLCHAIN=local`.
 
 ## Local store
 
@@ -118,6 +127,118 @@ Boundaries of these guarantees:
   handle. If another program opens the database file directly, ignoring the lock, the
   store degrades to SQLite's own integrity and transaction checks rather than an
   absolute guarantee of exclusivity.
+
+## Development-only local web host
+
+> **DEVELOPMENT ONLY — unauthenticated, unisolated.** The host has no
+> authentication, authorization lifecycle, isolation, TLS or multi-user support
+> and no CORS. It refuses a non-loopback listener and must never be exposed. The
+> page and every response say `development-only, unauthenticated, unisolated`;
+> that label is not a security control.
+
+The host starts only with an explicit `--agent` URL, binds only to `127.0.0.1`,
+and opens the existing client store before serving. It does not migrate, scan or
+repair the store, and it does not call a provider or the cloud.
+
+```sh
+# 1. Start the Agent development host first (see the VERA-Agent module):
+#    VERA_AGENT_PG_DSN=... go run ./cmd/vera-agent-dev --dev-unauthenticated --addr 127.0.0.1:0
+
+# 2. Start the local Client host. --dir defaults to %LOCALAPPDATA%\VERA\client.
+go run ./cmd/vera-client-host --agent http://127.0.0.1:<agent-port> --addr 127.0.0.1:8787
+```
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /` | The one embedded page. |
+| `POST /api/sessions` | Create a session for the supplied `operation_id`; an omitted id is generated and returned. |
+| `GET /api/sessions` | One bounded Agent page, merged with local state for those session ids only. |
+| `GET /api/sessions/{id}` | Read one Agent session, with the recovered local state. |
+| `POST /api/sessions/{id}/inputs` | Store and send one input through the existing `Sender`. |
+| `POST /api/creations/{id}/reconcile` | Recover one unresolved creation by the original identity; lookup only, never a new creation. |
+| `GET /api/lookup?kind=session-input\|session-create&id=...` | Read-only original-identity lookup. |
+
+The local API is a transport mapping, not a frozen contract:
+
+- `200` accepted/found, `202` **not** success (`state:"unknown"`: reconcile the
+  same identity, never create a new one), `400` invalid request, `404` gap,
+  `409` definite refusal, `507` the bounded unresolved index is full and the new
+  creation was refused before sending, `502` Agent unreachable or indeterminate,
+  `500` local persistence failure (`state:"not-sent"` means no request was
+  issued).
+- The body `state` is authoritative. `"not-sent"` is the only failure that
+  proves no request was issued.
+
+### Durable local state for the page
+
+The host adds no schema and never scans `assoc:v1:*` or `state:v1:*`. It writes
+three deterministic keys in the existing key-value table:
+
+- `create:v1:<operation_id>` — the durable creation attempt. It is written
+  `pending`, then `sent`, before the creation request; an unclear answer is
+  reconciled by the same `kind=session-create` identity and is never resent or
+  replaced by a new identity. A page reload that lost the response keeps the
+  operation id and can only reconcile it.
+- `state:v1:<session_id>` — the known creation identity and up to 20 known input
+  operation ids with their last state. A reload recovers the known operation
+  identities from here instead of inventing new ones. Every listed session is
+  read through this key; a full scan of `assoc:v1:*` or `state:v1:*` does not
+  exist.
+- `index:v1:create:unresolved` — one bounded list (at most 50 operation ids) of
+  creations that are not terminal yet. It exists only to discover an operation
+  whose browser-side id was lost; each id still resolves to its own
+  `create:v1:<operation_id>` record, which stays authoritative. A full index
+  refuses a new creation **before** any request (`507`, zero HTTP); it never
+  evicts an unresolved entry silently. Terminal records free their slot when
+  stored or read. The page lists the index under "Unresolved creations" and
+  "Look up original operation" calls only `GET /lookup?kind=session-create`; it
+  never resends a creation.
+- Input associations stay under `assoc:v1:<operation_id>`; the session index
+  only points at them. Dropping an old reference from the bounded input list does
+  not delete its association.
+
+### Write order and crash windows
+
+The creation record and the index are two separate keys, so a create is not one
+atomic transaction. The order is:
+
+1. `create:v1:<op>` = `pending`;
+2. `index:v1:create:unresolved` contains `<op>`;
+3. `create:v1:<op>` = `sent`;
+4. exactly one `POST /sessions`.
+
+A failure or crash before step 2 leaves a durable `pending` record but no index
+entry; nothing was sent, so there is no session to duplicate, but the operation
+is discoverable only if its id is still known. A failure or crash after step 2
+and before step 3 leaves a `pending` record and an index entry; nothing was
+sent, and the index can show "never sent". A failure at step 3 still sends
+nothing. A crash after step 3 but before or during step 4 is reconciled by the
+original-identity lookup; a gap becomes `unknown` and stays in the index. A
+terminal record removes its index entry best-effort; a failed removal is cleaned
+the next time the index is read. Any index write failure fails the call before
+the request (`ErrCreationNotSent` for a pending/new record; `500` with the
+honest existing state for a `sent`/`unknown` record), and the lifecycle's mutex
+serializes the index read-modify-write so two concurrent creations cannot lose
+one entry.
+
+The host serializes local state changes with one mutex because the key-value
+store has no compare-and-swap; it is a one-page development host, not a
+multi-client service.
+
+### Boundaries of the web step
+
+- One page, no frontend framework, no build step, no SPA, no remote font,
+  script or analytics.
+- Same-origin only by default; no CORS, no origin allowlist and no additional
+  security gate.
+- The receipt shown for an input is the Agent's acknowledgement, **not** a model
+  answer. The page and this README do not claim an end-to-end model chain.
+- Clearing browser storage no longer loses a known unresolved creation: the
+  bounded server-side index still names it. Clearing it does lose the page's
+  selected session and any *unsent* input pointer; selecting the session again
+  recovers its known inputs from `state:v1:<session_id>`.
+- The page is not a task, execution or delivery projection, and the local index
+  is not a platform-wide session catalog.
 
 ## Thin send layer
 
@@ -243,14 +364,11 @@ accepted.
 
 ### Boundaries
 
-- **Route scope of this layer:** the HTTP client implements exactly two routes of
-  the development host's five-route contract, `POST /sessions/{id}/inputs` and
-  `GET /lookup`, because sending a session input to an existing session and
-  reconciling one by identity are the only calls this layer makes.
-  `POST /sessions`, `GET /sessions` and `GET /sessions/{id}` are deliberately not
-  implemented here; session creation, listing and reading belong to the step that
-  first needs them (the UI step). Adding them is a new decision, not a gap in
-  this one.
+- **Route scope of this layer:** the send path uses `POST /sessions/{id}/inputs`
+  and `GET /lookup` (`kind=session-input`). The local web host additionally uses
+  the three directory routes, `POST /sessions`, `GET /sessions` and
+  `GET /sessions/{id}`, plus `GET /lookup` with `kind=session-create` for the
+  creation identity. No other route is implemented.
 - Only plain HTTP on `127.0.0.1` is accepted; credentials, TLS, paths and
   queries in the base URL are refused. The development host has no
   authentication or isolation, so the client adds none.
@@ -265,9 +383,10 @@ accepted.
 - The client records `unknown` for a transport failure even when nothing left
   the machine, because it cannot prove the request was not delivered. That
   conservatism is deliberate.
-- Not verified against a running development host: every test in this layer uses
-  an in-process loopback substitute, so no evidence here covers a real host
-  process, its own persistence or its version of the wire shapes.
+- The automated tests in this layer and in `internal/hostapi` use in-process
+  loopback substitutes. A separate manual acceptance run against the real Agent
+  development host and a real PostgreSQL container is reported outside the test
+  suite; `scripts/check.sh` alone does not prove that chain.
 
 ## License
 

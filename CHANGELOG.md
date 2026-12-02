@@ -21,3 +21,18 @@
 - 408 Request Timeout and 499 are excluded from that refusal class: both can
   arrive after the request was received, so they become unknown and are
   reconciled by one identity lookup instead of being called failed.
+- Added the development-only local web host (`cmd/vera-client-host`,
+  `internal/hostapi`, one embedded page) with same-origin `/api/*` routes for
+  create/list/get/input/lookup on `127.0.0.1` only.
+- Added the three directory routes and creation-identity lookup to the loopback
+  HTTP client, without changing the send path or duplicating the wire.
+- Added durable `create:v1:<operation_id>` and `state:v1:<session_id>` keys so a
+  page reload recovers known creation and input identities instead of creating
+  new ones; no schema change and no store enumeration.
+- Added one bounded `index:v1:create:unresolved` key for discoveries the browser
+  lost. The creation record and index are written before the request (index
+  failure sends nothing), a full index refuses new creations with `507` instead
+  of evicting, creation/index read-modify-write is serialized, and terminal
+  records free their slot. The page lists unresolved operations and recovers
+  them through `POST /api/creations/{id}/reconcile`, which only looks up the
+  original identity and never resends a creation.

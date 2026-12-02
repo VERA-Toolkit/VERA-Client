@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VERA Client — development host</title>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f7f7f4;
+    --panel: #ffffff;
+    --ink: #1d1d1a;
+    --muted: #5a5a54;
+    --line: #c8c8c0;
+    --accent: #0b57d0;
+    --warn-bg: #fff3cd;
+    --warn-ink: #6b4a00;
+    --warn-line: #b58900;
+    --space: 0.75rem;
+    --radius: 6px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0 auto;
+    max-width: 60rem;
+    padding: 1.5rem;
+    background: var(--bg);
+    color: var(--ink);
+    font: 1rem/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  h1 { font-size: 1.5rem; margin: 0 0 var(--space); }
+  h2 { font-size: 1.15rem; margin: 0 0 var(--space); }
+  h3 { font-size: 1rem; margin: 1rem 0 var(--space); }
+  p { margin: 0 0 var(--space); }
+  .warning {
+    border: 2px solid var(--warn-line);
+    border-radius: var(--radius);
+    background: var(--warn-bg);
+    color: var(--warn-ink);
+    padding: var(--space);
+    font-weight: 600;
+  }
+  .panel {
+    margin-block-start: 1.25rem;
+    padding: 1rem;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--panel);
+  }
+  .hint, .state { color: var(--muted); font-size: 0.9rem; }
+  .state { min-height: 1.5em; }
+  label { display: block; font-weight: 600; margin-block-end: 0.25rem; }
+  textarea, input {
+    width: 100%;
+    min-height: 3rem;
+    padding: 0.6rem;
+    border: 1px solid #767676;
+    border-radius: var(--radius);
+    background: #fff;
+    color: inherit;
+    font: inherit;
+  }
+  textarea { min-height: 5.5rem; resize: vertical; }
+  button {
+    min-height: 2.75rem;
+    padding: 0.5rem 0.9rem;
+    border: 1px solid var(--accent);
+    border-radius: var(--radius);
+    background: var(--accent);
+    color: #fff;
+    font: inherit;
+    cursor: pointer;
+  }
+  button.secondary { background: #fff; color: var(--accent); }
+  button:focus-visible, textarea:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  button:disabled { opacity: 0.55; cursor: progress; }
+  ul { margin: 0; padding-inline-start: 1.1rem; }
+  li { margin-block-end: 0.35rem; word-break: break-word; }
+  #sessions, #unresolved { list-style: none; padding: 0; }
+  #unresolved li { margin-block-end: 0.75rem; }
+  #sessions button {
+    width: 100%;
+    text-align: start;
+    background: #fff;
+    color: var(--ink);
+    border-color: var(--line);
+  }
+  #sessions button:hover { border-color: var(--accent); color: var(--accent); }
+  #sessions button[aria-current="true"] {
+    border-color: var(--accent);
+    box-shadow: inset 4px 0 0 var(--accent);
+  }
+  code { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; }
+</style>
+</head>
+<body>
+<header>
+  <h1>VERA Client</h1>
+  <p class="warning" role="note">DEVELOPMENT ONLY — unauthenticated, unisolated. Loopback only, no transport security, not a security boundary.</p>
+</header>
+<main>
+  <section class="panel" aria-labelledby="create-heading">
+    <h2 id="create-heading">New session</h2>
+    <p class="hint">A session is created through the Agent. The creation operation identity is stored before it is sent and is reused when you press the button again.</p>
+    <button id="create" type="button">Create session</button>
+    <p id="create-state" class="state" role="status" aria-live="polite">No session created from this page yet.</p>
+  </section>
+
+  <section class="panel" aria-labelledby="list-heading">
+    <h2 id="list-heading">Known sessions</h2>
+    <button id="refresh" class="secondary" type="button">Refresh list</button>
+    <p id="list-state" class="state" role="status" aria-live="polite"></p>
+    <ul id="sessions" aria-label="Sessions and locally known input operations"></ul>
+  </section>
+
+  <section class="panel" aria-labelledby="unresolved-heading">
+    <h2 id="unresolved-heading">Unresolved creations</h2>
+    <p class="hint">Recovered from the bounded local index. "Look up" only asks the Agent by the original creation identity; it never sends a new creation.</p>
+    <p id="unresolved-state" class="state" role="status" aria-live="polite">No unresolved creations.</p>
+    <ul id="unresolved" aria-label="Unresolved creation operations"></ul>
+  </section>
+
+  <section class="panel" aria-labelledby="send-heading">
+    <h2 id="send-heading">Send one input</h2>
+    <p id="selected-state" class="state" role="status" aria-live="polite">No session selected.</p>
+    <form id="send-form" aria-labelledby="send-heading">
+      <label for="text">Input text</label>
+      <textarea id="text" name="text" rows="3" required maxlength="4000" aria-describedby="text-hint"></textarea>
+      <p id="text-hint" class="hint">The input is stored and sent at most once. An accepted receipt means the Agent acknowledged it; it is not a model answer.</p>
+      <button id="send" type="submit">Send input</button>
+    </form>
+    <p id="send-state" class="state" role="status" aria-live="polite"></p>
+    <h3>Known input operations</h3>
+    <ul id="inputs" aria-label="Known input operations for the selected session"></ul>
+  </section>
+</main>
+<script>
+const KEYS = { selected: "vera.client.selected", pendingCreate: "vera.client.pendingCreate", pendingInput: "vera.client.pendingInput" };
+const byId = (id) => document.getElementById(id);
+let selected = localStorage.getItem(KEYS.selected) || "";
+
+function newOperationId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+function readPendingInput() {
+  try { return JSON.parse(localStorage.getItem(KEYS.pendingInput) || "null"); } catch { return null; }
+}
+function writePendingInput(value) {
+  if (value) localStorage.setItem(KEYS.pendingInput, JSON.stringify(value));
+  else localStorage.removeItem(KEYS.pendingInput);
+}
+async function api(path, init) {
+  const response = await fetch(path, { headers: { "Accept": "application/json", "Content-Type": "application/json" }, ...init });
+  let body;
+  try { body = await response.json(); } catch { body = { error: "unreadable response" }; }
+  return { status: response.status, body };
+}
+function addLine(list, text) {
+  const item = document.createElement("li");
+  item.textContent = text;
+  list.append(item);
+}
+function renderInputs(local) {
+  const list = byId("inputs");
+  list.replaceChildren();
+  if (!local || !local.inputs || local.inputs.length === 0) {
+    addLine(list, "No known input operations for this session.");
+    return;
+  }
+  for (const input of local.inputs) {
+    addLine(list, input.state + " · " + input.operation_id + (input.last_error ? " · " + input.last_error : "") + " · updated " + input.updated_at);
+  }
+}
+async function loadSession(id) {
+  if (!id) { byId("selected-state").textContent = "No session selected."; renderInputs(null); return; }
+  const { body } = await api("/api/sessions/" + encodeURIComponent(id));
+  if (body && body.session_id) {
+    byId("selected-state").textContent = "Selected session " + body.session_id + (body.created_at ? " (created " + body.created_at + ")" : "");
+    renderInputs(body.local);
+  } else {
+    byId("selected-state").textContent = "Session " + id + ": " + (body.state || body.error || "unknown state") + (body.detail ? " — " + body.detail : "");
+    renderInputs(body ? body.local : null);
+  }
+}
+function renderUnresolved(records, error) {
+  const list = byId("unresolved");
+  list.replaceChildren();
+  if (error) {
+    byId("unresolved-state").textContent = "Local creation index could not be read: " + error;
+    return;
+  }
+  if (!records || records.length === 0) {
+    byId("unresolved-state").textContent = "No unresolved creations.";
+    return;
+  }
+  byId("unresolved-state").textContent = records.length + " unresolved creation(s) recovered from the local index.";
+  for (const rec of records) {
+    const item = document.createElement("li");
+    const text = document.createElement("span");
+    text.textContent = rec.operation_id + " · " + rec.state + (rec.last_error ? " · " + rec.last_error : "");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "secondary";
+    button.textContent = "Look up original operation";
+    button.addEventListener("click", () => reconcileCreation(rec.operation_id));
+    item.append(text, document.createElement("br"), button);
+    list.append(item);
+  }
+}
+async function reconcileCreation(operationID) {
+  byId("unresolved-state").textContent = "Looking up operation " + operationID + " by its original identity…";
+  try {
+    const { body } = await api("/api/creations/" + encodeURIComponent(operationID) + "/reconcile", { method: "POST" });
+    if (body.state === "accepted") {
+      byId("unresolved-state").textContent = "Operation " + operationID + " resolved to session " + body.session_id + ". Nothing was resent.";
+      await loadList();
+      await selectSession(body.session_id);
+    } else if (body.state === "failed") {
+      byId("unresolved-state").textContent = "Operation " + operationID + " is a definite refusal; it was removed from the unresolved index.";
+      await loadList();
+    } else {
+      byId("unresolved-state").textContent = "Operation " + operationID + ": " + (body.state || "unknown") + (body.last_error ? " — " + body.last_error : "") + ". It stays in the index; nothing was resent.";
+      await loadList();
+    }
+  } catch (error) {
+    byId("unresolved-state").textContent = "Lookup failed: " + error.message + ". Nothing was resent.";
+  }
+}
+async function loadList() {
+  const { body } = await api("/api/sessions?limit=50");
+  const list = byId("sessions");
+  list.replaceChildren();
+  if (!Array.isArray(body.sessions)) {
+    byId("list-state").textContent = "Session list failed: " + (body.error || body.detail || "unknown error");
+    return;
+  }
+  renderUnresolved(body.unresolved_creations, body.unresolved_creations_error);
+  byId("list-state").textContent = body.sessions.length === 0 ? "No sessions yet." : body.sessions.length + " session(s)" + (body.has_more ? " · more available" : "");
+  for (const session of body.sessions) {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    const local = session.local && Array.isArray(session.local.inputs) ? session.local.inputs.length + " known input(s)" : "not tracked locally";
+    button.textContent = session.session_id + " · " + local;
+    if (session.session_id === selected) button.setAttribute("aria-current", "true");
+    button.addEventListener("click", () => selectSession(session.session_id));
+    item.append(button);
+    list.append(item);
+  }
+}
+async function selectSession(id) {
+  selected = id;
+  localStorage.setItem(KEYS.selected, id);
+  await loadSession(id);
+}
+async function createSession() {
+  let operationID = localStorage.getItem(KEYS.pendingCreate);
+  if (!operationID) {
+    operationID = newOperationId();
+    localStorage.setItem(KEYS.pendingCreate, operationID);
+  }
+  byId("create-state").textContent = "Creating with operation " + operationID + "…";
+  try {
+    const { body } = await api("/api/sessions", { method: "POST", body: JSON.stringify({ operation_id: operationID }) });
+    if (body.state === "accepted") {
+      localStorage.removeItem(KEYS.pendingCreate);
+      byId("create-state").textContent = "Session " + body.session_id + " " + (body.replayed ? "already existed for" : "was created for") + " operation " + body.operation_id + "." + (body.error ? " Local state warning: " + body.error : "");
+      await loadList();
+      await selectSession(body.session_id);
+    } else if (body.state === "failed") {
+      localStorage.removeItem(KEYS.pendingCreate);
+      byId("create-state").textContent = "Creation refused (" + (body.last_error || body.error) + "). Operation " + operationID + " is final and was not retried.";
+    } else if (body.state === "not-sent") {
+      byId("create-state").textContent = "Nothing was sent: " + (body.error || "the local creation record could not be stored") + ". Operation " + operationID + " is kept; pressing Create session retries it.";
+    } else {
+      byId("create-state").textContent = "Outcome unknown for operation " + operationID + ". Press Create session again to reconcile the same identity; no second session will be created." + (body.detail ? " " + body.detail : "");
+    }
+  } catch (error) {
+    byId("create-state").textContent = "Request failed before a state was read: " + error.message + ". Operation " + operationID + " is kept and reused on the next attempt.";
+  }
+}
+function describeInput(body) {
+  const base = "Operation " + (body.operation_id || "") + ": " + (body.state || body.error || "unknown state") + ".";
+  if (body.state === "not-sent") return base + " Nothing was sent. " + (body.error || "");
+  if (body.state === "accepted") return base + " The Agent acknowledged the input; this is a receipt, not a model answer.";
+  if (body.state === "unknown") return base + " " + (body.last_error || "No receipt recovered yet.") + " Press Send input again to reconcile the same operation, never a new one.";
+  return base + (body.last_error || body.detail || body.error ? " " + (body.last_error || body.detail || body.error) : "");
+}
+async function sendInput(event) {
+  event.preventDefault();
+  if (!selected) { byId("send-state").textContent = "Select a session first."; return; }
+  let text = byId("text").value;
+  if (!text.trim()) { byId("send-state").textContent = "Enter input text."; byId("text").focus(); return; }
+  let pending = readPendingInput();
+  if (pending && pending.session_id === selected) {
+    text = pending.content_text;
+    byId("text").value = text;
+  } else {
+    pending = { session_id: selected, operation_id: newOperationId(), content_text: text };
+    writePendingInput(pending);
+  }
+  byId("send").disabled = true;
+  byId("send-state").textContent = "Sending operation " + pending.operation_id + " to session " + selected + "…";
+  try {
+    const { body } = await api("/api/sessions/" + encodeURIComponent(selected) + "/inputs", { method: "POST", body: JSON.stringify({ operation_id: pending.operation_id, content_text: pending.content_text }) });
+    byId("send-state").textContent = describeInput(body);
+    if (body.state === "accepted" || body.state === "failed") {
+      writePendingInput(null);
+      if (body.state === "accepted") byId("text").value = "";
+    }
+    await loadSession(selected);
+    await loadList();
+  } catch (error) {
+    byId("send-state").textContent = "Request failed before a state was read: " + error.message + ". Operation " + pending.operation_id + " is kept and reused on the next attempt.";
+  } finally {
+    byId("send").disabled = false;
+  }
+}
+(async function init() {
+  byId("create").addEventListener("click", createSession);
+  byId("refresh").addEventListener("click", loadList);
+  byId("send-form").addEventListener("submit", sendInput);
+  const pendingCreate = localStorage.getItem(KEYS.pendingCreate);
+  if (pendingCreate) byId("create-state").textContent = "Unresolved creation operation " + pendingCreate + " is retained. Press Create session to reconcile the same identity.";
+  const pending = readPendingInput();
+  if (pending) {
+    byId("text").value = pending.content_text;
+    byId("send-state").textContent = "Unsent input operation " + pending.operation_id + " for session " + pending.session_id + " is retained.";
+  }
+  await loadList();
+  if (selected) await loadSession(selected);
+})();
+</script>
+</body>
+</html>
