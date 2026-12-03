@@ -250,7 +250,7 @@ func TestAdmitNewWire(t *testing.T) {
 	if len(calls) != 1 {
 		t.Fatalf("AdmitNew calls = %+v", calls)
 	}
-	if calls[0].path != "/sessions/inputs" {
+	if calls[0].path != HostRouteFirstInput {
 		t.Fatalf("AdmitNew path = %q", calls[0].path)
 	}
 	wantBody := `{"contract_version":"agent-session-input-v1","operation_id":"op-new","target":{"mode":"new"},"premise_basis":"dev-basis","content_text":"hello"}`

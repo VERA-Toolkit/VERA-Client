@@ -49,9 +49,11 @@ var ErrDraftBindingConflict = errors.New("client session: draft is already bound
 //
 // Binding is either DraftBindingUnbound or "bound:<agent session id>". Once
 // bound, it never changes. FirstInputOperationID is the one operation identity
-// the first input uses, so a retry or a restart keeps reconciling the same
-// request instead of forming a second session. Replayed is set on the value
-// returned for a replay and is never persisted.
+// the first input currently uses; a definite refusal releases it so a corrected
+// retry can use a fresh identity, while a possibly-applied outcome keeps it.
+// LastRefusal records the closed code/reason of the last definite refusal so the
+// draft view can explain why the previous attempt failed. Replayed is set on the
+// value returned for a replay and is never persisted.
 type Draft struct {
 	DraftID               string `json:"draft_id"`
 	Title                 string `json:"title,omitempty"`
@@ -59,6 +61,7 @@ type Draft struct {
 	UpdatedAt             string `json:"updated_at"`
 	Binding               string `json:"binding"`
 	FirstInputOperationID string `json:"first_input_operation_id,omitempty"`
+	LastRefusal           string `json:"last_refusal,omitempty"`
 	Replayed              bool   `json:"-"`
 }
 
@@ -104,7 +107,9 @@ func validateDraftTitle(title string) error {
 }
 
 // DraftJournal reads and writes draft records over the existing KVStore. It has
-// no cache: every read goes to the store.
+// no cache: every read goes to the store. It is not safe for concurrent use:
+// CreateDraft and BindDraft read and rewrite the bounded index, and the KVStore
+// has no compare-and-swap. The local host serializes calls with one mutex.
 type DraftJournal struct {
 	kv KVStore
 }
@@ -115,6 +120,11 @@ func NewDraftJournal(kv KVStore) *DraftJournal { return &DraftJournal{kv: kv} }
 // LoadDraft reads one draft; a missing draft is not an error.
 func (j *DraftJournal) LoadDraft(draftID string) (Draft, bool, error) {
 	if err := validateLabel("draft id", draftID); err != nil {
+		return Draft{}, false, err
+	}
+	// A draft id is also the selectable session path segment, so it must not
+	// contain a path separator or a control character.
+	if err := validatePathSegment("draft id", draftID); err != nil {
 		return Draft{}, false, err
 	}
 	raw, err := j.kv.Get(draftKey(draftID))
@@ -139,6 +149,11 @@ func (j *DraftJournal) LoadDraft(draftID string) (Draft, bool, error) {
 	}
 	if draft.FirstInputOperationID != "" {
 		if err := validateLabel("first input operation id", draft.FirstInputOperationID); err != nil {
+			return Draft{}, false, fmt.Errorf("%w: %s: %v", ErrCorrupt, draftKey(draftID), err)
+		}
+	}
+	if draft.LastRefusal != "" {
+		if err := validateLabel("last refusal", draft.LastRefusal); err != nil {
 			return Draft{}, false, fmt.Errorf("%w: %s: %v", ErrCorrupt, draftKey(draftID), err)
 		}
 	}
@@ -226,6 +241,41 @@ func (j *DraftJournal) EnsureFirstInputOperation(draftID, candidate string) (str
 		return "", err
 	}
 	return candidate, nil
+}
+
+// ClearFirstInputOperation releases the first-input identity after a definite
+// refusal and records the refusal code/reason. A definite refusal proves this
+// identity formed nothing, so a corrected retry is free to use a new one. An
+// outcome that may have been applied (sent or unknown) is never released this
+// way: it stays pinned to its original identity.
+func (j *DraftJournal) ClearFirstInputOperation(draftID, lastRefusal string) error {
+	if err := validateLabel("draft id", draftID); err != nil {
+		return err
+	}
+	lastRefusal = oneLine(lastRefusal)
+	if lastRefusal != "" {
+		if err := validateLabel("last refusal", lastRefusal); err != nil {
+			return err
+		}
+	}
+	draft, found, err := j.LoadDraft(draftID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return ErrNotFound
+	}
+	if draft.Bound() {
+		return fmt.Errorf("client session: draft %q is already bound", draftID)
+	}
+	draft.FirstInputOperationID = ""
+	draft.LastRefusal = lastRefusal
+	draft.UpdatedAt = timestamp(time.Now())
+	raw, err := json.Marshal(draft)
+	if err != nil {
+		return fmt.Errorf("client session: encode draft %q: %w", draftID, err)
+	}
+	return j.kv.Put(draftKey(draftID), raw)
 }
 
 // BindDraft records the Agent session a draft's first input formed. Binding is
@@ -321,6 +371,9 @@ func (j *DraftJournal) loadDraftIndex() (draftIndex, error) {
 	out := make([]string, 0, len(idx.DraftIDs))
 	for _, draftID := range idx.DraftIDs {
 		if err := validateLabel("draft id", draftID); err != nil {
+			return draftIndex{}, fmt.Errorf("%w: %s: %v", ErrCorrupt, draftIndexKey, err)
+		}
+		if err := validatePathSegment("draft id", draftID); err != nil {
 			return draftIndex{}, fmt.Errorf("%w: %s: %v", ErrCorrupt, draftIndexKey, err)
 		}
 		if seen[draftID] {

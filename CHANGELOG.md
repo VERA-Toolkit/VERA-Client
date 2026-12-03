@@ -43,3 +43,10 @@
   and binds the draft to the returned session id. The first-input operation id is
   stored on the draft, so a retry, a restart or a lost receipt reconciles the
   same identity instead of forming a second session.
+- Refined the draft lifecycle: a definite first-input refusal releases the
+  stored identity and records `last_refusal`, so a corrected retry may use a new
+  operation id, while a sent/unknown outcome stays pinned and changed content is
+  a conflict. The list returns local drafts with an `agent_error` when the Agent
+  page is unavailable instead of hiding them behind a 502, and an unreadable
+  draft index is reported separately as `drafts_error`. Draft ids are validated
+  as one path segment.

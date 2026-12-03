@@ -175,15 +175,21 @@ The local API follows the session-input HTTP contract shape (branch fields named
 by `outcome`), not a private transport:
 
 - Create: `201 created` / `200 replayed` with a local
-  `draft{draft_id,title,created_at,binding}`. The Agent is not contacted and the
+  `draft{draft_id,title,created_at,binding}` (and `last_refusal` when a previous
+  first-input attempt was definitely refused). The Agent is not contacted and the
   answer carries no receipt; only a local persistence failure answers
   `500 {"outcome":"not-sent","reason":"association_not_durable"|"creation_index_full"}`
-  and proves zero requests.
+  and proves zero requests. An unsafe draft id (path separator, control byte,
+  `.`/`..`) is `400 refused/invalid/invalid_operation_id`; an unsafe title is
+  `400 refused/invalid/invalid_title`.
 - List: `200 listed` with `sessions[]` (unbound drafts have `draft:true` and
   `binding:"unbound"` on the first page), `has_more`, an optional `next_cursor`,
-  `unresolved_creations` and an optional `drafts_error`; a domain refusal uses
-  its status (`400`/`403`/`422`/`409`), and a failed call after the handshake is
-  `502 unknown/agent-unreachable`.
+  `unresolved_creations`, an optional `drafts_error` and an optional
+  `agent_error`. Local drafts are read before the Agent page: if the Agent is
+  unavailable and a draft exists, the answer is still `200 listed` with the
+  drafts and `agent_error:"agent_instance_not_pinned"|"agent_instance_changed"|
+  "agent-unreachable"`; without a draft the route keeps the contract's `502`.
+  A domain refusal uses its status (`400`/`403`/`422`/`409`).
 - Get: `200 found` with `session{...}` (and optional `local`), or `200 gap`; a
   local draft is `200 found` with `draft:true` and no Agent call; a domain
   refusal uses its status (`400`/`403`/`422`/`409`), and a failed call is
@@ -195,6 +201,13 @@ by `outcome`), not a private transport:
   with `stage:"storage"`, or `502 unknown/agent-unreachable` after a transport
   failure. A first input that is accepted binds the draft to the receipt's
   `session.session_id`.
+  A **definite refusal** from the Agent (`400`/`403`/`422`, including a refusal
+  it classes `conflict`) releases the draft's first-input identity and records
+  `last_refusal`, so a corrected retry may use a new `operation_id`. A locally
+  detected `409 content_mismatch` against a sent/unknown identity does **not**
+  release it, because the original request may already own a session. A failed
+  local binding after an accepted first input is answered `202 unknown` with
+  `stage:"commit"`; the retry replays the same receipt and binds it.
 - Lookup: `200 found` with the Agent's `finding`, `200 gap`, `403`/`400`/`422`
   refused, or a top-level `502/503 {"outcome":"unknown","kind":…,"stage":…,
   "observed_at":…}` (`storage` uses 503, `agent-unreachable` uses 502).
@@ -232,10 +245,12 @@ The host adds no schema and never scans `assoc:v1:*` or `state:v1:*`. It writes
 deterministic keys in the existing key-value table:
 
 - `draft:v1:<draft_id>` — one local draft: the local id, an optional title, the
-  times, the binding (`unbound` or `bound:<agent session id>`) and, once it is
-  chosen, the one first-input operation id. It is written without contacting the
-  Agent, holds no body text and no secret, and survives a restart. A binding is
-  immutable.
+  times, the binding (`unbound` or `bound:<agent session id>`), the current
+  first-input operation id and the last refusal code/reason. It is written
+  without contacting the Agent, holds no body text and no secret, and survives a
+  restart. A binding is immutable. A definite refusal clears the operation id
+  (the identity formed nothing) and records why; a sent/unknown outcome keeps it
+  pinned so a retry reconciles instead of forming a second session.
 - `index:v1:drafts` — one bounded list (at most 50 draft ids) of unbound drafts,
   used to list them as new sessions without scanning the store. A full index
   refuses a new draft **before** anything is stored (`500 not-sent`, zero HTTP)
@@ -255,6 +270,15 @@ deterministic keys in the existing key-value table:
   only from stores written by an earlier build (the page still offers the
   read-only `session-create` lookup for them); the current create path never
   writes them.
+
+Draft-layer failure mapping (the reason labels keep the contract's closed
+`not-sent` set): a draft record that cannot be read is
+`association_unreadable`; a first-input identity that cannot be stored is
+`association_not_durable`; a full draft index is `creation_index_full`; a failed
+local binding after an accepted first input is `202 unknown` with
+`stage:"commit"`, never a success and never `not-sent`. The list reports a local
+draft-index read failure as `drafts_error` and an unavailable Agent page as
+`agent_error`, separately, so neither hides the other.
 
 ### Write order and crash windows
 
@@ -277,6 +301,16 @@ found lookup supplies the session id and binds the draft, a gap leaves the draft
 unbound and unknown. An unreachable Agent never binds anything. The draft and
 the index are two writes, so a failed record write removes its index entry
 best-effort; an index entry whose record is missing is dropped on read.
+
+A definite refusal stores `failed`, releases the draft's first-input identity
+(recording `last_refusal`) and sends nothing new, so a corrected retry may use a
+fresh identity; a `sent`/`unknown` outcome keeps the identity pinned and the next
+attempt only reconciles it. A changed-content retry against a pinned identity is
+a `409 conflict/content_mismatch` and never a new request. An `unknown` whose
+lookup stays a gap is therefore not released automatically (draft deletion and a
+forced discard are out of this batch); the draft stays unbound and selectable
+until the Agent can answer, which is deliberate: a fresh identity could form a
+second session.
 
 The host serializes local state changes with one mutex because the key-value
 store has no compare-and-swap; it is a one-page development host, not a

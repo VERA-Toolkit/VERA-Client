@@ -5,15 +5,19 @@ package hostapi
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+
+	client "github.com/VERA-Toolkit/VERA-Client"
 )
 
 // firstInputReceiptJSON is the new-session admission receipt: the operation kind
-// stays session-input and the target names mode new, as the 2026-12-03 session
-// formation delta requires.
+// stays session-input, the target names mode new, and the receipt names the
+// session the input formed.
 func firstInputReceiptJSON(op, sessionID string) string {
 	return `{"operation":{"version":"agent-session-input-v1","scope":"dev:local","kind":"session-input","id":"` + op + `"},` +
 		`"acceptance":{"fact":"accepted","stored_in":"agent-postgres","schema_version":4,"accepted_at":"2026-01-01T00:00:01Z"},` +
@@ -35,7 +39,7 @@ func storedHas(kv *testKV, needle string) string {
 	return ""
 }
 
-// TestCreateDraftIssuesNoAgentRequest is AC1: creating a session only writes a
+// TestCreateDraftIssuesNoAgentRequest: creating a session only writes a
 // local draft, so the Agent sees no business request at all.
 func TestCreateDraftIssuesNoAgentRequest(t *testing.T) {
 	kv := newTestKV()
@@ -80,7 +84,7 @@ func TestCreateDraftIssuesNoAgentRequest(t *testing.T) {
 	}
 }
 
-// TestDraftSurvivesRestartAndLists is AC2: the draft is durable, listable as a
+// TestDraftSurvivesRestartAndLists: the draft is durable, listable as a
 // new session, selectable, and holds no body text.
 func TestDraftSurvivesRestartAndLists(t *testing.T) {
 	kv := newTestKV()
@@ -144,7 +148,7 @@ func TestDraftSurvivesRestartAndLists(t *testing.T) {
 	}
 }
 
-// TestFirstInputBindsDraft is AC3: one Agent request with target.mode=new binds
+// TestFirstInputBindsDraft: one Agent request with target.mode=new binds
 // the draft to the returned session id, and the list identity switches.
 func TestFirstInputBindsDraft(t *testing.T) {
 	kv := newTestKV()
@@ -190,7 +194,7 @@ func TestFirstInputBindsDraft(t *testing.T) {
 	}
 	var sent []byte
 	for _, req := range agent.businessRequests() {
-		if req.method == http.MethodPost && req.path == "/sessions/inputs" {
+		if req.method == http.MethodPost && req.path == client.HostRouteFirstInput {
 			sent = req.body
 		}
 	}
@@ -251,7 +255,7 @@ func TestFirstInputBindsDraft(t *testing.T) {
 	}
 }
 
-// TestFirstInputUnreachableKeepsDraftUnbound is AC4: an unreachable Agent leaves
+// TestFirstInputUnreachableKeepsDraftUnbound: an unreachable Agent leaves
 // the draft unbound, and a retry reuses the stored operation id instead of
 // sending a second new-session request.
 func TestFirstInputUnreachableKeepsDraftUnbound(t *testing.T) {
@@ -295,7 +299,7 @@ func TestFirstInputUnreachableKeepsDraftUnbound(t *testing.T) {
 	}
 	var sentOp string
 	for _, req := range agent.businessRequests() {
-		if req.method == http.MethodPost && req.path == "/sessions/inputs" {
+		if req.method == http.MethodPost && req.path == client.HostRouteFirstInput {
 			var wire struct {
 				OperationID string `json:"operation_id"`
 			}
@@ -331,9 +335,9 @@ func TestFirstInputUnreachableKeepsDraftUnbound(t *testing.T) {
 	kv.mu.Unlock()
 }
 
-// TestFirstInputLostReceiptBindsThroughLookup is AC4's "look up the original":
-// when the receipt is lost, the identity lookup supplies the session id and the
-// same draft binds without a second new-session request.
+// TestFirstInputLostReceiptBindsThroughLookup: when the receipt is lost, the
+// identity lookup supplies the session id and the same draft binds without a
+// second new-session request.
 func TestFirstInputLostReceiptBindsThroughLookup(t *testing.T) {
 	kv := newTestKV()
 	lookupFound := `{"outcome":"found","kind":"session-input","finding":{"receipt":` + firstInputReceiptJSON("op-6", "s-10") + `,"observed_at":"2026-01-01T00:00:02Z","coverage":["record","content"],"source":"agent-postgres"}}`
@@ -385,7 +389,7 @@ func TestFirstInputLostReceiptBindsThroughLookup(t *testing.T) {
 	}
 }
 
-// TestFirstInputWithDeadAgentKeepsDraftUnbound is AC4 with an Agent that is not
+// TestFirstInputWithDeadAgentKeepsDraftUnbound covers an Agent that is not
 // reachable at all: the first input fails closed, nothing is bound, and a retry
 // keeps the same stored operation identity.
 func TestFirstInputWithDeadAgentKeepsDraftUnbound(t *testing.T) {
@@ -459,4 +463,371 @@ func TestDraftIndexIsBounded(t *testing.T) {
 	if reqs := agent.businessRequests(); len(reqs) != 0 {
 		t.Fatalf("the bounded draft index reached the Agent: %+v", reqs)
 	}
+}
+
+// TestCreateRejectsUnsafeDraftID checks that the draft id, which is also the
+// selectable path segment, cannot contain a path separator or control byte.
+func TestCreateRejectsUnsafeDraftID(t *testing.T) {
+	kv := newTestKV()
+	agent := &fakeAgent{}
+	agentSrv := agent.start(t)
+	srv := newHost(t, kv, agentSrv.URL)
+
+	for _, id := range []string{"draft/slash", `draft\slash`, "..", ".", "a\nb", strings.Repeat("a", 201)} {
+		status, body := call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": id})
+		if status != http.StatusBadRequest {
+			t.Fatalf("unsafe draft id %q = %d %+v", id, status, body)
+		}
+		if code, reason := refusedBody(t, body); code != "invalid" || reason != "invalid_operation_id" {
+			t.Fatalf("unsafe draft id %q refusal = %+v", id, body)
+		}
+	}
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	for key := range kv.m {
+		if strings.HasPrefix(key, "draft:v1:") || key == "index:v1:drafts" {
+			t.Fatalf("an unsafe draft id was stored under %q", key)
+		}
+	}
+}
+
+// TestCreateRejectsInvalidTitle checks the bounded single-line title rule.
+func TestCreateRejectsInvalidTitle(t *testing.T) {
+	kv := newTestKV()
+	agent := &fakeAgent{}
+	agentSrv := agent.start(t)
+	srv := newHost(t, kv, agentSrv.URL)
+
+	for _, title := range []string{"bad\ntitle", strings.Repeat("a", 201)} {
+		status, body := call(t, srv, http.MethodPost, "/api/sessions", map[string]string{
+			"operation_id": "draft-title",
+			"title":        title,
+		})
+		if status != http.StatusBadRequest {
+			t.Fatalf("invalid title = %d %+v", status, body)
+		}
+		if code, reason := refusedBody(t, body); code != "invalid" || reason != "invalid_title" {
+			t.Fatalf("invalid title refusal = %+v", body)
+		}
+	}
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	if _, ok := kv.m["draft:v1:draft-title"]; ok {
+		t.Fatalf("a draft with an invalid title was stored")
+	}
+}
+
+// TestFirstInputDefiniteRefusalAllowsFreshRetry checks that a refusal which
+// proves no session was formed releases the first-input identity, records the
+// refusal, and lets a corrected retry use a new operation id.
+func TestFirstInputDefiniteRefusalAllowsFreshRetry(t *testing.T) {
+	kv := newTestKV()
+	var attempts []string
+	agent := &fakeAgent{
+		firstInput: func(op, premise, text string) (int, string) {
+			attempts = append(attempts, op)
+			if op == "op-1" {
+				return http.StatusBadRequest, `{"outcome":"refused","refusal":{"code":"invalid","reason":"invalid_content"}}`
+			}
+			if op == "op-2" && text == "corrected" {
+				return http.StatusOK, `{"outcome":"accepted","receipt":` + firstInputReceiptJSON(op, "s-1") + `}`
+			}
+			return http.StatusBadRequest, `{"outcome":"refused","refusal":{"code":"invalid","reason":"invalid_content"}}`
+		},
+		get: func(id string) (int, string) {
+			return http.StatusOK, `{"outcome":"found","session":{"session_id":"s-1","title":"Session 99999999","created_at":"2026-01-01T00:00:00Z"}}`
+		},
+	}
+	agentSrv := agent.start(t)
+	srv := newHost(t, kv, agentSrv.URL)
+
+	if status, body := call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": "draft-1"}); status != http.StatusCreated {
+		t.Fatalf("create draft = %d %+v", status, body)
+	}
+	status, body := call(t, srv, http.MethodPost, "/api/sessions/draft-1/inputs", map[string]string{
+		"operation_id": "op-1",
+		"content_text": "first",
+	})
+	if status != http.StatusBadRequest {
+		t.Fatalf("refused first input = %d %+v", status, body)
+	}
+	if code, reason := refusedBody(t, body); code != "invalid" || reason != "invalid_content" {
+		t.Fatalf("refusal = %+v", body)
+	}
+
+	// The draft records why the attempt failed and is ready for a fresh identity.
+	status, body = call(t, srv, http.MethodGet, "/api/sessions/draft-1", nil)
+	session, _ := body["session"].(map[string]any)
+	if status != http.StatusOK || session["draft"] != true || session["binding"] != "unbound" || session["last_refusal"] != "invalid/invalid_content" {
+		t.Fatalf("draft after a definite refusal = %d %+v", status, body)
+	}
+
+	// A corrected retry with a new operation id is sent as a new attempt.
+	status, body = call(t, srv, http.MethodPost, "/api/sessions/draft-1/inputs", map[string]string{
+		"operation_id": "op-2",
+		"content_text": "corrected",
+	})
+	if status != http.StatusOK || body["outcome"] != "accepted" {
+		t.Fatalf("fresh first-input retry = %d %+v", status, body)
+	}
+	if got := agent.firstInputCount(); got != 2 {
+		t.Fatalf("first-input requests = %d, want 2 distinct attempts", got)
+	}
+	if len(attempts) != 2 || attempts[0] != "op-1" || attempts[1] != "op-2" {
+		t.Fatalf("attempted operation ids = %v", attempts)
+	}
+	status, body = call(t, srv, http.MethodGet, "/api/sessions/draft-1", nil)
+	session, _ = body["session"].(map[string]any)
+	if status != http.StatusOK || session["session_id"] != "s-1" {
+		t.Fatalf("draft after the fresh retry = %d %+v", status, body)
+	}
+}
+
+// TestFirstInputChangedContentIsConflict checks the boundary: a possibly-applied
+// identity stays pinned, so changed content is a conflict and the original
+// content still reconciles without a second new-session request.
+func TestFirstInputChangedContentIsConflict(t *testing.T) {
+	kv := newTestKV()
+	agent := &fakeAgent{
+		firstInput: func(op, premise, text string) (int, string) {
+			return http.StatusBadGateway, `{"outcome":"unknown","stage":"agent-unreachable"}`
+		},
+		lookup: func(kind, id string) (int, string) {
+			return http.StatusBadGateway, `{"outcome":"unknown","stage":"agent-unreachable"}`
+		},
+	}
+	agentSrv := agent.start(t)
+	srv := newHost(t, kv, agentSrv.URL)
+
+	if status, body := call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": "draft-1"}); status != http.StatusCreated {
+		t.Fatalf("create draft = %d %+v", status, body)
+	}
+	if status, body := call(t, srv, http.MethodPost, "/api/sessions/draft-1/inputs", map[string]string{
+		"operation_id": "op-1",
+		"content_text": "first",
+	}); status != http.StatusBadGateway {
+		t.Fatalf("unknown first input = %d %+v", status, body)
+	}
+
+	status, body := call(t, srv, http.MethodPost, "/api/sessions/draft-1/inputs", map[string]string{
+		"operation_id": "op-1",
+		"content_text": "changed",
+	})
+	if status != http.StatusConflict {
+		t.Fatalf("changed content = %d %+v, want 409", status, body)
+	}
+	if code, reason := refusedBody(t, body); code != "conflict" || reason != "content_mismatch" {
+		t.Fatalf("changed-content refusal = %+v", body)
+	}
+	if got := agent.firstInputCount(); got != 1 {
+		t.Fatalf("first-input requests = %d; changed content must not be sent", got)
+	}
+	status, body = call(t, srv, http.MethodGet, "/api/sessions/draft-1", nil)
+	session, _ := body["session"].(map[string]any)
+	if status != http.StatusOK || session["draft"] != true || session["last_refusal"] != nil {
+		t.Fatalf("draft after a conflict = %d %+v", status, body)
+	}
+
+	// The original identity still owns the request; the original content only
+	// reconciles it and never sends a second attempt.
+	if status, body := call(t, srv, http.MethodPost, "/api/sessions/draft-1/inputs", map[string]string{
+		"operation_id": "op-1",
+		"content_text": "first",
+	}); status != http.StatusBadGateway {
+		t.Fatalf("original-content retry = %d %+v", status, body)
+	}
+	if got := agent.firstInputCount(); got != 1 {
+		t.Fatalf("first-input requests = %d; a retry must not form a second session", got)
+	}
+}
+
+// TestFirstInputConflictAcrossModes checks that a new-session request never
+// replays an existing-session association and reports target_mismatch.
+func TestFirstInputConflictAcrossModes(t *testing.T) {
+	kv := newTestKV()
+	agent := &fakeAgent{
+		input: func(id, op, text string) (int, string) {
+			return http.StatusOK, `{"outcome":"accepted","receipt":` + inputReceiptJSON(op) + `}`
+		},
+	}
+	agentSrv := agent.start(t)
+	srv := newHost(t, kv, agentSrv.URL)
+
+	if status, body := call(t, srv, http.MethodPost, "/api/sessions/s-1/inputs", map[string]string{
+		"operation_id": "op-1",
+		"content_text": "hello",
+	}); status != http.StatusOK {
+		t.Fatalf("existing input = %d %+v", status, body)
+	}
+	if status, body := call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": "draft-mode"}); status != http.StatusCreated {
+		t.Fatalf("create draft = %d %+v", status, body)
+	}
+	status, body := call(t, srv, http.MethodPost, "/api/sessions/draft-mode/inputs", map[string]string{
+		"operation_id": "op-1",
+		"content_text": "hello",
+	})
+	if status != http.StatusConflict {
+		t.Fatalf("new-mode replay of an existing association = %d %+v", status, body)
+	}
+	if code, reason := refusedBody(t, body); code != "conflict" || reason != "target_mismatch" {
+		t.Fatalf("cross-mode refusal = %+v", body)
+	}
+	if got := agent.firstInputCount(); got != 0 {
+		t.Fatalf("first-input requests = %d, want 0", got)
+	}
+	status, body = call(t, srv, http.MethodGet, "/api/sessions/draft-mode", nil)
+	session, _ := body["session"].(map[string]any)
+	if status != http.StatusOK || session["draft"] != true || session["binding"] != "unbound" {
+		t.Fatalf("draft after a cross-mode conflict = %d %+v", status, body)
+	}
+}
+
+// TestFirstInputBindFailureIsUnknownThenRebinds checks the window where the
+// Agent accepted the input but the local draft binding was not durable: the
+// answer is unknown, and a retry binds the same receipt without a second send.
+func TestFirstInputBindFailureIsUnknownThenRebinds(t *testing.T) {
+	kv := &failNthPutKV{testKV: newTestKV(), prefix: "draft:v1:", failAt: 3}
+	agent := &fakeAgent{
+		firstInput: func(op, premise, text string) (int, string) {
+			return http.StatusOK, `{"outcome":"accepted","receipt":` + firstInputReceiptJSON(op, "s-1") + `}`
+		},
+		get: func(id string) (int, string) {
+			return http.StatusOK, `{"outcome":"found","session":{"session_id":"s-1","title":"Session 99999999","created_at":"2026-01-01T00:00:00Z"}}`
+		},
+	}
+	agentSrv := agent.start(t)
+	srv := newHost(t, kv, agentSrv.URL)
+
+	if status, body := call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": "draft-1"}); status != http.StatusCreated {
+		t.Fatalf("create draft = %d %+v", status, body)
+	}
+	status, body := call(t, srv, http.MethodPost, "/api/sessions/draft-1/inputs", map[string]string{
+		"operation_id": "op-1",
+		"content_text": "hello",
+	})
+	if status != http.StatusAccepted || body["outcome"] != "unknown" || body["stage"] != "commit" {
+		t.Fatalf("bind failure = %d %+v, want 202 unknown/commit", status, body)
+	}
+	if _, ok := body["receipt"]; ok {
+		t.Fatalf("an unknown bind failure carried a receipt: %+v", body)
+	}
+	status, body = call(t, srv, http.MethodGet, "/api/sessions/draft-1", nil)
+	session, _ := body["session"].(map[string]any)
+	if status != http.StatusOK || session["draft"] != true {
+		t.Fatalf("draft after a bind failure = %d %+v", status, body)
+	}
+
+	// The retry replays the accepted association and now persists the binding.
+	status, body = call(t, srv, http.MethodPost, "/api/sessions/draft-1/inputs", map[string]string{
+		"operation_id": "op-1",
+		"content_text": "hello",
+	})
+	if status != http.StatusOK || body["outcome"] != "replayed" {
+		t.Fatalf("bind retry = %d %+v", status, body)
+	}
+	if got := agent.firstInputCount(); got != 1 {
+		t.Fatalf("first-input requests = %d; the retry must replay, not resend", got)
+	}
+	status, body = call(t, srv, http.MethodGet, "/api/sessions/draft-1", nil)
+	session, _ = body["session"].(map[string]any)
+	if status != http.StatusOK || session["session_id"] != "s-1" {
+		t.Fatalf("draft after a successful bind retry = %d %+v", status, body)
+	}
+}
+
+// TestListKeepsDraftsWhenAgentPageFails checks that local drafts survive an
+// Agent page failure, while a store with nothing local keeps the 502 branch.
+func TestListKeepsDraftsWhenAgentPageFails(t *testing.T) {
+	agent := &fakeAgent{
+		list: func(limit, cursor string) (int, string) {
+			return http.StatusServiceUnavailable, `{"outcome":"unknown","stage":"storage"}`
+		},
+	}
+	agentSrv := agent.start(t)
+
+	kv := newTestKV()
+	srv := newHost(t, kv, agentSrv.URL)
+	if status, body := call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": "draft-1"}); status != http.StatusCreated {
+		t.Fatalf("create draft = %d %+v", status, body)
+	}
+	status, body := call(t, srv, http.MethodGet, "/api/sessions?limit=50", nil)
+	if status != http.StatusOK || body["outcome"] != "listed" || body["agent_error"] != "agent-unreachable" {
+		t.Fatalf("list with a failed Agent page = %d %+v", status, body)
+	}
+	sessions, _ := body["sessions"].([]any)
+	if len(sessions) != 1 {
+		t.Fatalf("drafts after an Agent page failure = %+v", body)
+	}
+	if entry, _ := sessions[0].(map[string]any); entry["session_id"] != "draft-1" || entry["draft"] != true {
+		t.Fatalf("draft entry = %+v", entry)
+	}
+
+	empty := newHost(t, newTestKV(), agentSrv.URL)
+	status, body = call(t, empty, http.MethodGet, "/api/sessions?limit=50", nil)
+	if status != http.StatusBadGateway || body["outcome"] != "unknown" || body["stage"] != "agent-unreachable" {
+		t.Fatalf("list without local state = %d %+v, want 502 unknown/agent-unreachable", status, body)
+	}
+}
+
+// TestListReportsDraftIndexError checks that an unreadable draft index is
+// reported without hiding the Agent sessions.
+func TestListReportsDraftIndexError(t *testing.T) {
+	kv := &failKeyGetKV{testKV: newTestKV(), key: "index:v1:drafts"}
+	agent := &fakeAgent{
+		list: func(limit, cursor string) (int, string) {
+			return http.StatusOK, `{"outcome":"listed","sessions":[{"session_id":"s-1","title":"Session 11111111","created_at":"2026-01-01T00:00:00Z"}],"has_more":false}`
+		},
+	}
+	agentSrv := agent.start(t)
+	srv := newHost(t, kv, agentSrv.URL)
+
+	status, body := call(t, srv, http.MethodGet, "/api/sessions?limit=50", nil)
+	if status != http.StatusOK || body["outcome"] != "listed" {
+		t.Fatalf("list = %d %+v", status, body)
+	}
+	if body["drafts_error"] == nil || body["drafts_error"] == "" {
+		t.Fatalf("list did not report the draft index error: %+v", body)
+	}
+	sessions, _ := body["sessions"].([]any)
+	if len(sessions) != 1 {
+		t.Fatalf("list hid the Agent session on a draft index error: %+v", body)
+	}
+	if entry, _ := sessions[0].(map[string]any); entry["session_id"] != "s-1" {
+		t.Fatalf("list entry = %+v", entry)
+	}
+}
+
+// failKeyGetKV fails reads of one exact store key.
+type failKeyGetKV struct {
+	*testKV
+	key string
+}
+
+func (k *failKeyGetKV) Get(key string) ([]byte, error) {
+	if key == k.key {
+		return nil, errors.New("injected read failure")
+	}
+	return k.testKV.Get(key)
+}
+
+// failNthPutKV fails the nth write whose key carries prefix.
+type failNthPutKV struct {
+	*testKV
+	prefix string
+	failAt int
+	mu     sync.Mutex
+	puts   int
+}
+
+func (k *failNthPutKV) Put(key string, value []byte) error {
+	if strings.HasPrefix(key, k.prefix) {
+		k.mu.Lock()
+		k.puts++
+		n := k.puts
+		k.mu.Unlock()
+		if n == k.failAt {
+			return errors.New("injected write failure")
+		}
+	}
+	return k.testKV.Put(key, value)
 }

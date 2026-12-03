@@ -140,7 +140,7 @@ func (f *fakeAgent) start(t *testing.T) *httptest.Server {
 			if f.create != nil {
 				status, body = f.create(req.OperationID)
 			}
-		case r.Method == http.MethodPost && r.URL.Path == "/sessions/inputs":
+		case r.Method == http.MethodPost && r.URL.Path == client.HostRouteFirstInput:
 			f.firstInputs++
 			var req struct {
 				OperationID  string `json:"operation_id"`
@@ -451,10 +451,19 @@ func TestHealthDegradedWhenAgentUnreachable(t *testing.T) {
 	if draft, _ := body["draft"].(map[string]any); draft["draft_id"] != "draft-dead" || draft["binding"] != "unbound" {
 		t.Fatalf("dead-Agent draft = %+v", body)
 	}
-	if status, body := call(t, srv, http.MethodGet, "/api/sessions?limit=50", nil); status != http.StatusBadGateway {
+	// The list keeps the local draft visible and reports the Agent failure next
+	// to it, instead of swallowing the draft in a bare 502.
+	status, body = call(t, srv, http.MethodGet, "/api/sessions?limit=50", nil)
+	if status != http.StatusOK || body["outcome"] != "listed" || body["agent_error"] != "agent_instance_not_pinned" {
 		t.Fatalf("dead-Agent list = %d %+v", status, body)
-	} else if code, reason := refusedBody(t, body); code != "unavailable" || reason != "agent_instance_not_pinned" {
-		t.Fatalf("dead-Agent list refusal = %+v", body)
+	}
+	sessions, _ := body["sessions"].([]any)
+	if len(sessions) != 1 {
+		t.Fatalf("dead-Agent list sessions = %+v", body)
+	}
+	entry, _ := sessions[0].(map[string]any)
+	if entry["session_id"] != "draft-dead" || entry["draft"] != true {
+		t.Fatalf("dead-Agent draft list entry = %+v", entry)
 	}
 }
 
@@ -1193,6 +1202,14 @@ func TestTransportFailureIsUnknownAcrossRoutes(t *testing.T) {
 	if status != http.StatusCreated || body["outcome"] != "created" {
 		t.Fatalf("create with a dead Agent = %d %+v, want 201 created", status, body)
 	}
+	// The local draft is still listable; the Agent failure is reported next to it.
+	status, body = call(t, srv, http.MethodGet, "/api/sessions?limit=50", nil)
+	if status != http.StatusOK || body["outcome"] != "listed" || body["agent_error"] != "agent-unreachable" {
+		t.Fatalf("list with a dead Agent = %d %+v", status, body)
+	}
+	if sessions, _ := body["sessions"].([]any); len(sessions) != 1 {
+		t.Fatalf("list with a dead Agent hid the local draft: %+v", body)
+	}
 
 	cases := map[string]struct {
 		method string
@@ -1200,7 +1217,6 @@ func TestTransportFailureIsUnknownAcrossRoutes(t *testing.T) {
 		body   any
 		kind   string
 	}{
-		"list":   {http.MethodGet, "/api/sessions?limit=50", nil, ""},
 		"get":    {http.MethodGet, "/api/sessions/s-1", nil, ""},
 		"input":  {http.MethodPost, "/api/sessions/s-1/inputs", map[string]string{"operation_id": "input-1", "content_text": "hello"}, ""},
 		"lookup": {http.MethodGet, lookupPath("session-input", "input-1"), nil, "session-input"},

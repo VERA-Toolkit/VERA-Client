@@ -212,7 +212,8 @@ async function loadSession(id) {
       localStorage.setItem(KEYS.selected, selected);
     }
     if (session.draft) {
-      byId("selected-state").textContent = "Draft " + session.title + " (" + session.session_id + ", created " + session.created_at + ") — send the first input to start this session.";
+      const refused = session.last_refusal ? " Last attempt was refused: " + session.last_refusal + "." : "";
+      byId("selected-state").textContent = "Draft " + session.title + " (" + session.session_id + ", created " + session.created_at + ") — send the first input to start this session." + refused;
       renderInputs(body.local);
       return;
     }

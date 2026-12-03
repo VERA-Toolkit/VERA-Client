@@ -53,6 +53,20 @@ func TestDraftJournalBindingIsImmutable(t *testing.T) {
 	if opID, err := j.EnsureFirstInputOperation("draft-1", "op-2"); err != nil || opID != "op-1" {
 		t.Fatalf("second EnsureFirstInputOperation = %q, %v; the stored identity must win", opID, err)
 	}
+	// A definite refusal releases the identity and records why it failed.
+	if err := j.ClearFirstInputOperation("draft-1", "invalid/invalid_content"); err != nil {
+		t.Fatalf("ClearFirstInputOperation = %v", err)
+	}
+	cleared, _, err := j.LoadDraft("draft-1")
+	if err != nil {
+		t.Fatalf("LoadDraft: %v", err)
+	}
+	if cleared.FirstInputOperationID != "" || cleared.LastRefusal != "invalid/invalid_content" {
+		t.Fatalf("cleared draft = %+v", cleared)
+	}
+	if opID, err := j.EnsureFirstInputOperation("draft-1", "op-2"); err != nil || opID != "op-2" {
+		t.Fatalf("EnsureFirstInputOperation after a refusal = %q, %v; a fresh identity is allowed", opID, err)
+	}
 	if err := j.BindDraft("draft-1", "s-1"); err != nil {
 		t.Fatalf("BindDraft = %v", err)
 	}
@@ -69,7 +83,7 @@ func TestDraftJournalBindingIsImmutable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadDraft = %v", err)
 	}
-	if !draft.Bound() || draft.BoundSessionID() != "s-1" || draft.FirstInputOperationID != "op-1" {
+	if !draft.Bound() || draft.BoundSessionID() != "s-1" || draft.FirstInputOperationID != "op-2" {
 		t.Fatalf("bound draft = %+v", draft)
 	}
 }
@@ -170,5 +184,48 @@ func TestDraftRecordHoldsNoBody(t *testing.T) {
 		if strings.Contains(string(raw), forbidden) {
 			t.Fatalf("stored draft carries %q: %s", forbidden, raw)
 		}
+	}
+}
+
+// TestDraftJournalSurvivesRealStoreReopen checks that a draft lands in the
+// existing SQLite entries table and is readable after the store is closed and
+// reopened from the same directory.
+func TestDraftJournalSurvivesRealStoreReopen(t *testing.T) {
+	dir := testStoreDir(t)
+	store, _, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	journal := NewDraftJournal(store)
+	if _, err := journal.CreateDraft("draft-sqlite", "Persisted"); err != nil {
+		t.Fatalf("CreateDraft: %v", err)
+	}
+	if _, err := journal.EnsureFirstInputOperation("draft-sqlite", "op-sqlite"); err != nil {
+		t.Fatalf("EnsureFirstInputOperation: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, _, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() {
+		if err := reopened.Close(); err != nil {
+			t.Errorf("Close after reopen: %v", err)
+		}
+	}()
+
+	draft, found, err := NewDraftJournal(reopened).LoadDraft("draft-sqlite")
+	if err != nil || !found {
+		t.Fatalf("LoadDraft after reopen = %+v, %v, %v", draft, found, err)
+	}
+	if draft.Title != "Persisted" || draft.Binding != DraftBindingUnbound || draft.FirstInputOperationID != "op-sqlite" {
+		t.Fatalf("draft after reopen = %+v", draft)
+	}
+	drafts, err := NewDraftJournal(reopened).UnboundDrafts()
+	if err != nil || len(drafts) != 1 || drafts[0].DraftID != "draft-sqlite" {
+		t.Fatalf("UnboundDrafts after reopen = %+v, %v", drafts, err)
 	}
 }

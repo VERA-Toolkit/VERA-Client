@@ -34,6 +34,11 @@ const (
 	hostContractVersion  = "agent-session-input-v1"
 	hostKindSessionInput = "session-input"
 
+	// HostRouteFirstInput is the Agent route a first input uses to form a
+	// session. It is exported so a conformance driver and the request builder
+	// share one value instead of hard-coding the path in two places.
+	HostRouteFirstInput = "/sessions/inputs"
+
 	// agentInstanceHeader carries the instance id fixed at the startup
 	// handshake. The Agent rejects a request without it or with another id.
 	agentInstanceHeader = "X-VERA-Agent-Instance"
@@ -333,7 +338,7 @@ func (c *HostClient) AdmitNew(ctx context.Context, req AdmitNewRequest) (AdmitRe
 	if err != nil {
 		return AdmitResult{}, fmt.Errorf("client sender: encode first input: %w", err)
 	}
-	status, raw, err := c.do(ctx, http.MethodPost, c.endpoint("/sessions/inputs", nil), body, true)
+	status, raw, err := c.do(ctx, http.MethodPost, c.endpoint(HostRouteFirstInput, nil), body, true)
 	if err != nil {
 		return AdmitResult{}, err
 	}

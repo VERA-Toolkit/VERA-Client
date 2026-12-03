@@ -308,10 +308,11 @@ type notSentResponse struct {
 // no receipt: only the local id, the optional title, the times and the binding
 // state. No body text or credential is stored in or returned from a draft.
 type draftView struct {
-	DraftID   string `json:"draft_id"`
-	Title     string `json:"title"`
-	CreatedAt string `json:"created_at"`
-	Binding   string `json:"binding"`
+	DraftID     string `json:"draft_id"`
+	Title       string `json:"title"`
+	CreatedAt   string `json:"created_at"`
+	Binding     string `json:"binding"`
+	LastRefusal string `json:"last_refusal,omitempty"`
 }
 
 // createResponse is the created or replayed branch of POST /api/sessions. The
@@ -325,12 +326,13 @@ type createResponse struct {
 // client knows locally. A local draft is shown with Draft set and binding
 // unbound; it is not an Agent session yet.
 type sessionView struct {
-	SessionID string     `json:"session_id"`
-	Title     string     `json:"title"`
-	CreatedAt string     `json:"created_at"`
-	Draft     bool       `json:"draft,omitempty"`
-	Binding   string     `json:"binding,omitempty"`
-	Local     *localView `json:"local,omitempty"`
+	SessionID   string     `json:"session_id"`
+	Title       string     `json:"title"`
+	CreatedAt   string     `json:"created_at"`
+	Draft       bool       `json:"draft,omitempty"`
+	Binding     string     `json:"binding,omitempty"`
+	LastRefusal string     `json:"last_refusal,omitempty"`
+	Local       *localView `json:"local,omitempty"`
 }
 
 // localInputView is the contract's non-secret local input reference: identity
@@ -376,6 +378,11 @@ type listResponse struct {
 	// separate from the Agent page, so an unreadable draft index never hides an
 	// Agent session.
 	DraftsError string `json:"drafts_error,omitempty"`
+	// AgentError is set when the Agent page could not be read but the local
+	// drafts are still returned: agent_instance_not_pinned,
+	// agent_instance_changed or agent-unreachable. Its presence means Sessions
+	// holds local drafts only.
+	AgentError string `json:"agent_error,omitempty"`
 }
 
 // getResponse is the found or gap branch of GET /api/sessions/{id}.
@@ -500,7 +507,9 @@ func (h *handler) createSession(w http.ResponseWriter, r *http.Request) {
 		}
 		operationID = id
 	}
-	if !validLabel(operationID) {
+	// The operation id becomes the draft id, which is also the selectable path
+	// segment (/api/sessions/{id}), so it must be safe as one segment.
+	if !validSessionSegment(operationID) {
 		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_operation_id")
 		return
 	}
@@ -527,10 +536,11 @@ func (h *handler) createSession(w http.ResponseWriter, r *http.Request) {
 // omitted it; only the list gives an unbound draft a temporary display name.
 func draftViewOf(draft client.Draft) *draftView {
 	return &draftView{
-		DraftID:   draft.DraftID,
-		Title:     draft.Title,
-		CreatedAt: draft.CreatedAt,
-		Binding:   draft.Binding,
+		DraftID:     draft.DraftID,
+		Title:       draft.Title,
+		CreatedAt:   draft.CreatedAt,
+		Binding:     draft.Binding,
+		LastRefusal: draft.LastRefusal,
 	}
 }
 
@@ -542,11 +552,12 @@ func draftSessionView(draft client.Draft) sessionView {
 		title = "New session " + shortIdentifier(draft.DraftID)
 	}
 	return sessionView{
-		SessionID: draft.DraftID,
-		Title:     title,
-		CreatedAt: draft.CreatedAt,
-		Draft:     true,
-		Binding:   client.DraftBindingUnbound,
+		SessionID:   draft.DraftID,
+		Title:       title,
+		CreatedAt:   draft.CreatedAt,
+		Draft:       true,
+		Binding:     client.DraftBindingUnbound,
+		LastRefusal: draft.LastRefusal,
 	}
 }
 
@@ -590,23 +601,58 @@ func (h *handler) listSessions(w http.ResponseWriter, r *http.Request) {
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
+
+	cursor := r.URL.Query().Get("cursor")
+	out := listResponse{Outcome: "listed", Sessions: []sessionView{}, UnresolvedCreations: []unresolvedView{}}
+	// Local drafts are a local fact. Read them before the Agent so an
+	// unavailable Agent cannot hide the new sessions the user may select; they
+	// are merged only on the first page, so the Agent cursor still addresses the
+	// Agent directory.
+	if cursor == "" {
+		drafts, draftErr := h.drafts.UnboundDrafts()
+		if draftErr != nil {
+			out.DraftsError = client.OneLine(draftErr.Error())
+		}
+		out.Sessions = draftSessionViews(drafts)
+	}
+	// localOnly answers with the local drafts and the Agent failure instead of a
+	// bare 502, unless there is nothing local to show.
+	localOnly := func(agentError string) bool {
+		if len(out.Sessions) == 0 && out.DraftsError == "" {
+			return false
+		}
+		out.AgentError = agentError
+		writeJSON(w, http.StatusOK, out)
+		return true
+	}
+
 	if !h.ensureAgentInstance(r.Context()) {
+		if localOnly("agent_instance_not_pinned") {
+			return
+		}
 		writeRefused(w, http.StatusBadGateway, "unavailable", "agent_instance_not_pinned")
 		return
 	}
-	result, err := h.host.ListSessions(r.Context(), limit, r.URL.Query().Get("cursor"))
+	result, err := h.host.ListSessions(r.Context(), limit, cursor)
 	if err != nil {
+		if localOnly("agent-unreachable") {
+			return
+		}
 		writeTechnicalUnknown(w, http.StatusBadGateway, "agent-unreachable")
 		return
 	}
-	out := listResponse{Outcome: "listed", Sessions: []sessionView{}, UnresolvedCreations: []unresolvedView{}}
 	switch result.Kind {
 	case client.SessionListOK:
 	case client.SessionListRefused:
 		if client.AgentInstanceMismatch(result.Refusal) {
+			if localOnly("agent_instance_changed") {
+				return
+			}
 			writeRefused(w, http.StatusBadGateway, "unavailable", "agent_instance_changed")
 			return
 		}
+		// A domain refusal is about the Agent page itself, not about the local
+		// drafts; keep its closed status and code.
 		code, reason := "unavailable", ""
 		if result.Refusal != nil {
 			if result.Refusal.Code != "" {
@@ -617,11 +663,13 @@ func (h *handler) listSessions(w http.ResponseWriter, r *http.Request) {
 		writeRefused(w, refusalStatus(code), code, reason)
 		return
 	default:
+		if localOnly("agent-unreachable") {
+			return
+		}
 		writeTechnicalUnknown(w, http.StatusBadGateway, "agent-unreachable")
 		return
 	}
 
-	out.Sessions = make([]sessionView, 0, len(result.Page.Sessions))
 	for _, s := range result.Page.Sessions {
 		out.Sessions = append(out.Sessions, sessionView{
 			SessionID: s.SessionID,
@@ -650,21 +698,16 @@ func (h *handler) listSessions(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 	}
-	// Unbound drafts are local "new sessions". They are merged only on the first
-	// Agent page, so the Agent cursor still addresses the Agent directory.
-	if r.URL.Query().Get("cursor") == "" {
-		drafts, draftErr := h.drafts.UnboundDrafts()
-		if draftErr != nil {
-			out.DraftsError = client.OneLine(draftErr.Error())
-		} else if len(drafts) > 0 {
-			merged := make([]sessionView, 0, len(drafts)+len(out.Sessions))
-			for _, draft := range drafts {
-				merged = append(merged, draftSessionView(draft))
-			}
-			out.Sessions = append(merged, out.Sessions...)
-		}
-	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// draftSessionViews renders the unbound drafts as new-session list entries.
+func draftSessionViews(drafts []client.Draft) []sessionView {
+	out := make([]sessionView, 0, len(drafts))
+	for _, draft := range drafts {
+		out = append(out, draftSessionView(draft))
+	}
+	return out
 }
 
 // getSession reads one session from the Agent and answers the contract's found
@@ -818,6 +861,16 @@ func (h *handler) sendFirstInput(w http.ResponseWriter, r *http.Request, draft c
 	if errors.Is(sendErr, client.ErrNotSent) {
 		writeNotSent(w, "association_not_durable")
 		return
+	}
+	if assoc.State == client.StateFailed {
+		// A definite refusal proves this identity formed nothing. Release it so
+		// a corrected retry can use a fresh operation id instead of replaying
+		// the same terminal refusal forever. The refusal is kept on the draft as
+		// a verifiable fact for the page.
+		refusal := (&client.Refusal{Code: assoc.RefusalCode, Reason: assoc.RefusalReason}).Label()
+		if clearErr := h.drafts.ClearFirstInputOperation(draft.DraftID, refusal); clearErr != nil {
+			log.Printf("hostapi: could not release the failed first-input identity: %v", clearErr)
+		}
 	}
 	h.writeInputResult(w, assoc, operationID, "", func(sessionID string) error {
 		return h.drafts.BindDraft(draft.DraftID, sessionID)
