@@ -4,15 +4,16 @@ User-facing client and development-only local host.
 
 ## Status
 
-The SQLite-backed client store, a thin store-before-send layer for session
-inputs, a bounded local index for unresolved session creations, and a
-**local-development, loopback-only** local web host (`cmd/vera-client-host`)
-that serves one page and a same-origin JSON API on loopback. The host checks the
-actual loopback `Host`, requires a same-origin `Origin` on mutations, and pins
-the Agent instance id at startup; it still has no authentication, authorization
-lifecycle, isolation, TLS or multi-user support. No production service, real
-model or production endpoint is implemented. The public/private release
-boundary must be confirmed before pushing further internal contracts.
+The SQLite-backed client store, a local draft journal for new sessions (the
+Agent is contacted only when the first input is sent), a thin store-before-send
+layer for session inputs, and a **local-development, loopback-only** local web
+host (`cmd/vera-client-host`) that serves one page and a same-origin JSON API on
+loopback. The host checks the actual loopback `Host`, requires a same-origin
+`Origin` on mutations, and pins the Agent instance id at startup; it still has
+no authentication, authorization lifecycle, isolation, TLS or multi-user
+support. No production service, real model or production endpoint is
+implemented. The public/private release boundary must be confirmed before
+pushing further internal contracts.
 
 ## Requirements and checks
 
@@ -49,8 +50,9 @@ cached afterwards). `scripts/check.sh` runs gofmt, vet, test and build.
 
 ## Package layout
 
-- Root library package: the local client store, the thin send layer, and the
-  session-directory and creation-journal extension used by the local host.
+- Root library package: the local client store, the thin send layer, the local
+  draft journal, and the session-directory and legacy creation-journal extension
+  used by the local host.
 - `cmd/vera-client-host/`: the development-only local web host.
 - `internal/hostapi/`: the page/API handler, session forwarding and local state
   merge.
@@ -163,33 +165,36 @@ go run ./cmd/vera-client-host --agent http://127.0.0.1:<agent-port> --listen 127
 | --- | --- |
 | `GET /` | The one embedded page. |
 | `GET /api/health` | `status` `ok`/`degraded`, this host's instance id, and the Agent's instance, schema and model/tool counters when reachable. |
-| `POST /api/sessions` | Create a session for the supplied `operation_id`; an omitted id is generated and echoed in the receipt. |
-| `GET /api/sessions` | One bounded Agent page, merged with local state for those session ids only. |
-| `GET /api/sessions/{id}` | Read one Agent session, with the recovered local state. |
-| `POST /api/sessions/{id}/inputs` | Store and send one input through the existing `Sender`. |
+| `POST /api/sessions` | Create a local draft for the supplied `operation_id`; an omitted id is generated. The Agent is not contacted. |
+| `GET /api/sessions` | One bounded Agent page, with unbound local drafts shown as new sessions and local state merged for those Agent session ids only. |
+| `GET /api/sessions/{id}` | Read one Agent session; an unbound draft id is answered from the store, and a bound draft resolves to its Agent session. |
+| `POST /api/sessions/{id}/inputs` | Store and send one input through the existing `Sender`. For an unbound draft this is the one `target.mode="new"` request that forms the session and binds the draft. |
 | `GET /api/lookup?kind=session-input\|session-create&id=...` | Read-only original-identity lookup; it never creates, resends or repairs local state. |
 
 The local API follows the session-input HTTP contract shape (branch fields named
 by `outcome`), not a private transport:
 
-- Create: `201 created` / `200 replayed` with the Agent's creation receipt,
-  `400`/`403` refused, `202 unknown` + `stage:"commit"` + `operation`,
-  `503 unknown` + `stage:"storage"`, `500 {"outcome":"not-sent","reason":
-  "association_not_durable"|"creation_index_full"}` only when no request was
-  issued, or `502 unknown/agent-unreachable` after a transport/unreadable call.
-- List: `200 listed` with `sessions[]`, `has_more`, an optional `next_cursor`
-  and `unresolved_creations`; a domain refusal uses its status
-  (`400`/`403`/`422`/`409`), and a failed call after the handshake is
+- Create: `201 created` / `200 replayed` with a local
+  `draft{draft_id,title,created_at,binding}`. The Agent is not contacted and the
+  answer carries no receipt; only a local persistence failure answers
+  `500 {"outcome":"not-sent","reason":"association_not_durable"|"creation_index_full"}`
+  and proves zero requests.
+- List: `200 listed` with `sessions[]` (unbound drafts have `draft:true` and
+  `binding:"unbound"` on the first page), `has_more`, an optional `next_cursor`,
+  `unresolved_creations` and an optional `drafts_error`; a domain refusal uses
+  its status (`400`/`403`/`422`/`409`), and a failed call after the handshake is
   `502 unknown/agent-unreachable`.
 - Get: `200 found` with `session{...}` (and optional `local`), or `200 gap`; a
-  domain refusal uses its status (`400`/`403`/`422`/`409`), and a failed call is
+  local draft is `200 found` with `draft:true` and no Agent call; a domain
+  refusal uses its status (`400`/`403`/`422`/`409`), and a failed call is
   `502 unknown/agent-unreachable`.
 - Input: `200 accepted`/`replayed` with the receipt, `409 refused/conflict` with
   the Agent's `content_mismatch`/`target_mismatch`/`premise_mismatch`, `400`,
   `403`, `422`, `500 not-sent` (zero requests; `association_not_durable` or
   `association_unreadable`), `202 unknown` with `stage:"commit"`, `503 unknown`
   with `stage:"storage"`, or `502 unknown/agent-unreachable` after a transport
-  failure.
+  failure. A first input that is accepted binds the draft to the receipt's
+  `session.session_id`.
 - Lookup: `200 found` with the Agent's `finding`, `200 gap`, `403`/`400`/`422`
   refused, or a top-level `502/503 {"outcome":"unknown","kind":…,"stage":…,
   "observed_at":…}` (`storage` uses 503, `agent-unreachable` uses 502).
@@ -224,60 +229,54 @@ by `outcome`), not a private transport:
 ### Durable local state for the page
 
 The host adds no schema and never scans `assoc:v1:*` or `state:v1:*`. It writes
-three deterministic keys in the existing key-value table:
+deterministic keys in the existing key-value table:
 
-- `create:v1:<operation_id>` — the durable creation attempt, including the
-  Agent's creation receipt (session id and title) so a replay can return the
-  original receipt unchanged. It is written `pending`, then `sent`, before the
-  creation request; an unclear answer is reconciled by the same
-  `kind=session-create` identity and is never resent or replaced by a new
-  identity. A page reload that lost the response keeps the operation id and can
-  only look it up.
-- `state:v1:<session_id>` — the known creation identity and up to 20 known input
-  operation ids with their last state. A reload recovers the known operation
-  identities from here instead of inventing new ones. Every listed session is
-  read through this key; a full scan of `assoc:v1:*` or `state:v1:*` does not
-  exist. The contract's `local` view exposes only `create_operation_id`,
-  `created_at`, `inputs[{operation_id,state}]` and a read `error`.
-- `index:v1:create:unresolved` — one bounded list (at most 50 operation ids) of
-  creations that are not terminal yet. It exists only to discover an operation
-  whose browser-side id was lost; each id still resolves to its own
-  `create:v1:<operation_id>` record, which stays authoritative. A full index
-  refuses a new creation **before** any request (`500 not-sent`, zero HTTP); it
-  never evicts an unresolved entry silently. Terminal records free their slot
-  when stored or read. The page lists the index under "Unresolved creations" and
-  "Look up original operation" calls only the read-only
-  `GET /api/lookup?kind=session-create`; it never resends a creation and does not
-  rewrite local state.
-- Input associations stay under `assoc:v1:<operation_id>`; the session index
-  only points at them. Each association stores the Agent's receipt (no content
-  text), the request digest, the non-secret content/premise digests, the state
-  and any closed refusal code/reason. Dropping an old reference from the bounded
-  input list does not delete its association.
+- `draft:v1:<draft_id>` — one local draft: the local id, an optional title, the
+  times, the binding (`unbound` or `bound:<agent session id>`) and, once it is
+  chosen, the one first-input operation id. It is written without contacting the
+  Agent, holds no body text and no secret, and survives a restart. A binding is
+  immutable.
+- `index:v1:drafts` — one bounded list (at most 50 draft ids) of unbound drafts,
+  used to list them as new sessions without scanning the store. A full index
+  refuses a new draft **before** anything is stored (`500 not-sent`, zero HTTP)
+  and never evicts a draft silently; binding a draft frees its slot, and a stale
+  id is dropped when the index is read.
+- `state:v1:<session_id>` — up to 20 known input operation ids with their last
+  state. A reload recovers the known operation identities from here instead of
+  inventing new ones. A session formed by a first input has no
+  `create_operation_id`; the local view then carries only `created_at`,
+  `inputs[{operation_id,state}]` and a read `error`.
+- `assoc:v1:<operation_id>` — one input association. The session index only
+  points at it. Each association stores the Agent's receipt (no content text),
+  the request digest, the non-secret content/premise digests, the input mode,
+  the state and any closed refusal code/reason. Dropping an old reference from
+  the bounded input list does not delete its association.
+- Legacy: `create:v1:<operation_id>` and `index:v1:create:unresolved` are read
+  only from stores written by an earlier build (the page still offers the
+  read-only `session-create` lookup for them); the current create path never
+  writes them.
 
 ### Write order and crash windows
 
-The creation record and the index are two separate keys, so a create is not one
-atomic transaction. The order is:
+The draft, the first-input identity and the association are separate keys. The
+order is:
 
-1. `create:v1:<op>` = `pending`;
-2. `index:v1:create:unresolved` contains `<op>`;
-3. `create:v1:<op>` = `sent`;
-4. exactly one `POST /sessions`.
+1. `index:v1:drafts` contains `<draft>`; `draft:v1:<draft>` is written
+   `unbound`;
+2. on the first input, `first_input_operation_id` is written on the draft;
+3. the association is written `pending`, then `sent`, then exactly one
+   `POST /sessions/inputs` with `target.mode="new"`;
+4. an accepted receipt (or the original-identity lookup) writes the binding to
+   `draft:v1:<draft>` and frees the draft's index slot.
 
-A failure or crash before step 2 leaves a durable `pending` record but no index
-entry; nothing was sent, so there is no session to duplicate, but the operation
-is discoverable only if its id is still known. A failure or crash after step 2
-and before step 3 leaves a `pending` record and an index entry; nothing was
-sent, and the index can show "never sent". A failure at step 3 still sends
-nothing. A crash after step 3 but before or during step 4 is reconciled by the
-original-identity lookup; a gap becomes `unknown` and stays in the index. A
-terminal record removes its index entry best-effort; a failed removal is cleaned
-the next time the index is read. Any index write failure fails the call before
-the request (`ErrCreationNotSent` for a pending/new record; `202 unknown` for a
-`sent`/`unknown` record whose outcome is not this call's to claim), and the
-lifecycle's mutex serializes the index read-modify-write so two concurrent
-creations cannot lose one entry.
+A crash before step 2 leaves an unbound draft and nothing was sent. A crash
+after step 2 and before step 3 leaves the stored identity, so a retry reuses it
+and cannot form a second session. A failure at step 3 sends nothing. A crash
+after step 3 but before or during step 4 is reconciled by the same identity: a
+found lookup supplies the session id and binds the draft, a gap leaves the draft
+unbound and unknown. An unreachable Agent never binds anything. The draft and
+the index are two writes, so a failed record write removes its index entry
+best-effort; an index entry whose record is missing is dropped on read.
 
 The host serializes local state changes with one mutex because the key-value
 store has no compare-and-swap; it is a one-page development host, not a
@@ -292,11 +291,10 @@ multi-client service.
   no CORS policy, because no cross-origin request is meant to work.
 - The receipt shown for an input is the Agent's acknowledgement, **not** a model
   answer. The page and this README do not claim an end-to-end model chain.
-- Clearing browser storage no longer loses a known unresolved creation: the
-  bounded server-side index still names it. Clearing it does lose the page's
-  selected session and any *unacknowledged* input pointer (including an unknown
-  outcome that may already have been sent); selecting the session again
-  recovers its known inputs from `state:v1:<session_id>`.
+- Clearing browser storage loses the page's selected session or draft and any
+  *unacknowledged* input pointer (including an unknown outcome that may already
+  have been sent), but not the draft itself: it stays in Client SQLite and stays
+  listable, and known inputs stay in `state:v1:<session_id>`.
 - The page is not a task, execution or delivery projection, and the local index
   is not a platform-wide session catalog.
 
@@ -309,11 +307,16 @@ typed record in the existing key-value store.
 ### Association record
 
 One record per operation identity, stored under `assoc:v1:<operation_id>` as JSON
-with `operation_id`, `session_id`, `target_agent`, `target_scope`,
+with `operation_id`, `session_id`, `mode`, `target_agent`, `target_scope`,
 `request_digest`, `content_digest`, `premise_digest`, `state`, `created_at`,
 `updated_at`, `receipt`, `last_error`, `refusal_code` and `refusal_reason`. The
 receipt is the Agent's admission receipt stored verbatim; its content branch
 carries only `digest` and `length`, never the text.
+
+`mode` is empty for an input to an existing session and `"new"` for the first
+input that forms one. It is part of the request digest, so the two request
+shapes can never replay as each other; an existing-session digest keeps the
+earlier field list so records written by an older build still reconcile.
 
 The record keeps the non-secret minimum a reconciliation needs — the original
 operation identity, the session, the target agent and scope, and the digests —
@@ -338,7 +341,9 @@ so no unbounded value reaches the store key or the record.
 1. `pending` is written first. If that write fails, nothing is sent.
 2. `sent` is written before the request leaves the process. If that write fails,
    nothing is sent either.
-3. Exactly one `POST /sessions/{id}/inputs` follows.
+3. Exactly one admission request follows: `POST /sessions/{id}/inputs` for an
+   existing session, or `POST /sessions/inputs` with `target.mode="new"` for a
+   first input that forms the session.
 4. The result is stored: `accepted` with the receipt, `failed` with the domain
    refusal, or `unknown`.
 
@@ -414,11 +419,13 @@ accepted.
 
 ### Boundaries
 
-- **Route scope of this layer:** the send path uses `POST /sessions/{id}/inputs`
-  and `GET /lookup` (`kind=session-input`). The local web host additionally uses
-  the three directory routes, `POST /sessions`, `GET /sessions` and
-  `GET /sessions/{id}`, `GET /lookup` with `kind=session-create` for the creation
-  identity, and `GET /health` for the startup handshake and the local health
+- **Route scope of this layer:** the send path uses `POST /sessions/{id}/inputs`,
+  `POST /sessions/inputs` for a first input, and `GET /lookup`
+  (`kind=session-input`). The local web host additionally uses the directory
+  routes `GET /sessions` and `GET /sessions/{id}`, and `GET /lookup` with
+  `kind=session-create` for legacy creation recovery. `POST /sessions` exists
+  only for the legacy creation journal and is not called by the local create
+  route any more. `GET /health` is the startup handshake and the local health
   probe. No other route is implemented.
 - Every forwarded request carries `X-VERA-Agent-Instance`, the id fixed by the
   startup handshake. No business request is sent before that id exists.

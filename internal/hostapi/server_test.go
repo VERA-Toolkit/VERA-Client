@@ -89,24 +89,26 @@ type recordedRequest struct {
 // route is a function so one test can change an answer without rebuilding the
 // server.
 type fakeAgent struct {
-	mu      sync.Mutex
-	healths int
-	creates int
-	lists   int
-	gets    int
-	inputs  int
-	lookups int
+	mu          sync.Mutex
+	healths     int
+	creates     int
+	lists       int
+	gets        int
+	inputs      int
+	firstInputs int
+	lookups     int
 
 	requests []recordedRequest
 
 	healthStatus int
 	healthBody   string
 
-	create func(op string) (int, string)
-	list   func(limit, cursor string) (int, string)
-	get    func(id string) (int, string)
-	input  func(id, op, text string) (int, string)
-	lookup func(kind, id string) (int, string)
+	create     func(op string) (int, string)
+	list       func(limit, cursor string) (int, string)
+	get        func(id string) (int, string)
+	input      func(id, op, text string) (int, string)
+	firstInput func(op, premise, text string) (int, string)
+	lookup     func(kind, id string) (int, string)
 }
 
 func (f *fakeAgent) start(t *testing.T) *httptest.Server {
@@ -137,6 +139,17 @@ func (f *fakeAgent) start(t *testing.T) *httptest.Server {
 			_ = json.Unmarshal(raw, &req)
 			if f.create != nil {
 				status, body = f.create(req.OperationID)
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/sessions/inputs":
+			f.firstInputs++
+			var req struct {
+				OperationID  string `json:"operation_id"`
+				PremiseBasis string `json:"premise_basis"`
+				ContentText  string `json:"content_text"`
+			}
+			_ = json.Unmarshal(raw, &req)
+			if f.firstInput != nil {
+				status, body = f.firstInput(req.OperationID, req.PremiseBasis, req.ContentText)
 			}
 		case r.Method == http.MethodGet && r.URL.Path == "/sessions":
 			f.lists++
@@ -177,6 +190,13 @@ func (f *fakeAgent) counts() (healths, creates, inputs, lookups int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.healths, f.creates, f.inputs, f.lookups
+}
+
+// firstInputCount returns how many first-input requests reached the fake Agent.
+func (f *fakeAgent) firstInputCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.firstInputs
 }
 
 // businessRequests returns the recorded non-health requests.
@@ -422,12 +442,14 @@ func TestHealthDegradedWhenAgentUnreachable(t *testing.T) {
 		t.Fatalf("page with a dead Agent = %d", status)
 	}
 
-	status, body = call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": "create-1"})
-	if status != http.StatusBadGateway {
-		t.Fatalf("create with a dead Agent = %d %+v", status, body)
+	// Creating a session is a local draft, so it works with a dead Agent and
+	// sends nothing. Only the routes that read or forward need the Agent.
+	status, body = call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": "draft-dead"})
+	if status != http.StatusCreated || body["outcome"] != "created" {
+		t.Fatalf("draft with a dead Agent = %d %+v", status, body)
 	}
-	if code, reason := refusedBody(t, body); code != "unavailable" || reason != "agent_instance_not_pinned" {
-		t.Fatalf("dead Agent refusal = %+v", body)
+	if draft, _ := body["draft"].(map[string]any); draft["draft_id"] != "draft-dead" || draft["binding"] != "unbound" {
+		t.Fatalf("dead-Agent draft = %+v", body)
 	}
 	if status, body := call(t, srv, http.MethodGet, "/api/sessions?limit=50", nil); status != http.StatusBadGateway {
 		t.Fatalf("dead-Agent list = %d %+v", status, body)
@@ -436,86 +458,88 @@ func TestHealthDegradedWhenAgentUnreachable(t *testing.T) {
 	}
 }
 
-// TestCreateListGetInputAndRefresh walks the page flow with the contract shape
-// and then rebuilds the handler over the same store, which is what a browser
-// refresh does.
+// TestCreateListGetInputAndRefresh walks the draft flow: create a local draft
+// with zero Agent requests, list it, send the first input that forms the Agent
+// session, then rebuild the handler over the same store, which is what a
+// browser refresh does.
 func TestCreateListGetInputAndRefresh(t *testing.T) {
 	kv := newTestKV()
+	formed := false
 	agent := &fakeAgent{
-		create: func(op string) (int, string) {
-			if op != "create-1" {
-				return http.StatusBadRequest, `{"outcome":"refused","refusal":{"code":"invalid","reason":"invalid_identity"}}`
+		firstInput: func(op, premise, text string) (int, string) {
+			if op != "input-1" || text != "hello" {
+				return http.StatusBadRequest, `{"outcome":"refused","refusal":{"code":"invalid","reason":"invalid_content"}}`
 			}
-			return http.StatusCreated, `{"outcome":"created","receipt":` + createReceiptJSON(op) + `}`
+			formed = true
+			return http.StatusOK, `{"outcome":"accepted","receipt":` + firstInputReceiptJSON(op, "s-1") + `}`
 		},
 		list: func(limit, cursor string) (int, string) {
 			if limit != "50" || cursor != "" {
 				return http.StatusBadRequest, `{"outcome":"refused","refusal":{"code":"invalid","reason":"invalid_limit"}}`
 			}
-			return http.StatusOK, `{"outcome":"listed","sessions":[{"session_id":"s-1","title":"Session 11111111","created_at":"2026-01-01T00:00:00Z"}],"has_more":false}`
+			if !formed {
+				// The Agent has no session before the first input.
+				return http.StatusOK, `{"outcome":"listed","sessions":[],"has_more":false}`
+			}
+			return http.StatusOK, `{"outcome":"listed","sessions":[{"session_id":"s-1","title":"Session 99999999","created_at":"2026-01-01T00:00:00Z"}],"has_more":false}`
 		},
 		get: func(id string) (int, string) {
 			if id != "s-1" {
 				return http.StatusOK, `{"outcome":"gap","gap":{"reason":"unknown","scope":"record"}}`
 			}
-			return http.StatusOK, `{"outcome":"found","session":{"session_id":"s-1","title":"Session 11111111","created_at":"2026-01-01T00:00:00Z"}}`
-		},
-		input: func(id, op, text string) (int, string) {
-			if id != "s-1" || op != "input-1" || text != "hello" {
-				return http.StatusBadRequest, `{"outcome":"refused","refusal":{"code":"invalid","reason":"invalid_content"}}`
-			}
-			return http.StatusOK, `{"outcome":"accepted","receipt":` + inputReceiptJSON(op) + `}`
+			return http.StatusOK, `{"outcome":"found","session":{"session_id":"s-1","title":"Session 99999999","created_at":"2026-01-01T00:00:00Z"}}`
 		},
 		lookup: func(kind, id string) (int, string) {
-			switch {
-			case kind == "session-create" && id == "create-1":
-				return http.StatusOK, `{"outcome":"found","kind":"session-create","finding":{"receipt":` + createReceiptJSON(id) + `,"session":{"session_id":"s-1","title":"Session 11111111","created_at":"2026-01-01T00:00:00Z"},"observed_at":"2026-01-01T00:00:02Z","coverage":["record"],"source":"agent-postgres"}}`
-			case kind == "session-input" && id == "input-1":
-				return http.StatusOK, `{"outcome":"found","kind":"session-input","finding":{"receipt":` + inputReceiptJSON(id) + `,"observed_at":"2026-01-01T00:00:02Z","coverage":["record","content"],"source":"agent-postgres"}}`
-			default:
-				return http.StatusOK, `{"outcome":"gap","kind":"` + kind + `","gap":{"reason":"unknown","scope":"record","observed_at":"2026-01-01T00:00:02Z","source":"agent-postgres"}}`
+			if kind == "session-input" && id == "input-1" {
+				return http.StatusOK, `{"outcome":"found","kind":"session-input","finding":{"receipt":` + firstInputReceiptJSON(id, "s-1") + `,"observed_at":"2026-01-01T00:00:02Z","coverage":["record","content"],"source":"agent-postgres"}}`
 			}
+			return http.StatusOK, `{"outcome":"gap","kind":"` + kind + `","gap":{"reason":"unknown","scope":"record","observed_at":"2026-01-01T00:00:02Z","source":"agent-postgres"}}`
 		},
 	}
 	agentSrv := agent.start(t)
 	srv := newHost(t, kv, agentSrv.URL)
 
-	status, body := call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": "create-1"})
+	// Creating a session is a local draft: the Agent sees no business request.
+	status, body := call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": "draft-1", "title": "Idea"})
 	if status != http.StatusCreated || body["outcome"] != "created" {
-		t.Fatalf("create = %d %+v", status, body)
+		t.Fatalf("create draft = %d %+v", status, body)
 	}
-	receipt, _ := body["receipt"].(map[string]any)
-	session, _ := receipt["session"].(map[string]any)
-	if session == nil || session["session_id"] != "s-1" || session["title"] != "Session 11111111" {
-		t.Fatalf("create receipt = %+v", receipt)
+	draft, _ := body["draft"].(map[string]any)
+	if draft["draft_id"] != "draft-1" || draft["title"] != "Idea" || draft["binding"] != "unbound" {
+		t.Fatalf("draft view = %+v", draft)
+	}
+	if reqs := agent.businessRequests(); len(reqs) != 0 {
+		t.Fatalf("draft create reached the Agent: %+v", reqs)
 	}
 
-	status, body = call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": "create-1"})
+	status, body = call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": "draft-1"})
 	if status != http.StatusOK || body["outcome"] != "replayed" {
 		t.Fatalf("replay = %d %+v", status, body)
 	}
-	_, creates, _, _ := agent.counts()
-	if creates != 1 {
-		t.Fatalf("creates = %d, want 1", creates)
+	if reqs := agent.businessRequests(); len(reqs) != 0 {
+		t.Fatalf("draft replay reached the Agent: %+v", reqs)
 	}
 
+	// The list shows the unbound draft as a new session.
 	status, body = call(t, srv, http.MethodGet, "/api/sessions?limit=50", nil)
 	sessions, _ := body["sessions"].([]any)
 	if status != http.StatusOK || body["outcome"] != "listed" || len(sessions) != 1 {
-		t.Fatalf("list = %d %+v", status, body)
+		t.Fatalf("list with draft = %d %+v", status, body)
 	}
 	entry, _ := sessions[0].(map[string]any)
-	if entry["title"] != "Session 11111111" {
-		t.Fatalf("list entry title = %v", entry["title"])
-	}
-	local, _ := entry["local"].(map[string]any)
-	if local == nil || local["create_operation_id"] != "create-1" {
-		t.Fatalf("list local = %+v", entry)
+	if entry["session_id"] != "draft-1" || entry["draft"] != true || entry["title"] != "Idea" {
+		t.Fatalf("draft list entry = %+v", entry)
 	}
 
-	status, body = call(t, srv, http.MethodPost, "/api/sessions/s-1/inputs", map[string]string{"operation_id": "input-1", "content_text": "hello"})
+	// The first input forms the Agent session and binds the draft.
+	status, body = call(t, srv, http.MethodPost, "/api/sessions/draft-1/inputs", map[string]string{"operation_id": "input-1", "content_text": "hello"})
 	if status != http.StatusOK || body["outcome"] != "accepted" || body["receipt"] == nil {
-		t.Fatalf("input = %d %+v", status, body)
+		t.Fatalf("first input = %d %+v", status, body)
+	}
+	receipt, _ := body["receipt"].(map[string]any)
+	session, _ := receipt["session"].(map[string]any)
+	if session == nil || session["session_id"] != "s-1" {
+		t.Fatalf("first-input receipt = %+v", receipt)
 	}
 	// The response and the durable local bytes never carry the content text.
 	if strings.Contains(fmt.Sprint(body), "hello") {
@@ -534,11 +558,32 @@ func TestCreateListGetInputAndRefresh(t *testing.T) {
 		t.Fatalf("local store key %q carries the content text", foundText)
 	}
 
+	// The list identity switched to the Agent session.
+	status, body = call(t, srv, http.MethodGet, "/api/sessions?limit=50", nil)
+	sessions, _ = body["sessions"].([]any)
+	if status != http.StatusOK || len(sessions) != 1 {
+		t.Fatalf("list after binding = %d %+v", status, body)
+	}
+	entry, _ = sessions[0].(map[string]any)
+	if entry["session_id"] != "s-1" || entry["draft"] != nil || entry["title"] != "Session 99999999" {
+		t.Fatalf("bound list entry = %+v", entry)
+	}
+
+	// Selecting the original draft id now names the Agent session.
+	status, body = call(t, srv, http.MethodGet, "/api/sessions/draft-1", nil)
+	if status != http.StatusOK || body["outcome"] != "found" {
+		t.Fatalf("get bound draft = %d %+v", status, body)
+	}
+	session, _ = body["session"].(map[string]any)
+	if session["session_id"] != "s-1" {
+		t.Fatalf("bound draft resolves to %+v", session)
+	}
+
 	status, body = call(t, srv, http.MethodGet, "/api/sessions/s-1", nil)
 	if status != http.StatusOK || body["outcome"] != "found" {
 		t.Fatalf("get = %d %+v", status, body)
 	}
-	local, _ = body["local"].(map[string]any)
+	local, _ := body["local"].(map[string]any)
 	inputs, _ := local["inputs"].([]any)
 	if len(inputs) != 1 {
 		t.Fatalf("get local inputs = %+v", local)
@@ -563,23 +608,23 @@ func TestCreateListGetInputAndRefresh(t *testing.T) {
 		t.Fatalf("gap = %+v", gap)
 	}
 
-	// Refresh: a new handler over the same store must recover both identities.
+	// Refresh: a new handler over the same store must recover the binding and
+	// the input index.
 	refreshed := newHost(t, kv, agentSrv.URL)
 	status, body = call(t, refreshed, http.MethodGet, "/api/sessions/s-1", nil)
 	local, _ = body["local"].(map[string]any)
 	inputs, _ = local["inputs"].([]any)
-	if status != http.StatusOK || local["create_operation_id"] != "create-1" || len(inputs) != 1 {
+	if status != http.StatusOK || len(inputs) != 1 {
 		t.Fatalf("refreshed get = %d %+v", status, body)
 	}
-
-	status, body = call(t, refreshed, http.MethodGet, lookupPath("session-create", "create-1"), nil)
-	finding, _ := body["finding"].(map[string]any)
-	foundSession, _ := finding["session"].(map[string]any)
-	if status != http.StatusOK || body["outcome"] != "found" || body["kind"] != "session-create" || foundSession["session_id"] != "s-1" {
-		t.Fatalf("creation lookup = %d %+v", status, body)
+	status, body = call(t, refreshed, http.MethodGet, "/api/sessions/draft-1", nil)
+	session, _ = body["session"].(map[string]any)
+	if status != http.StatusOK || session["session_id"] != "s-1" {
+		t.Fatalf("refreshed draft binding = %d %+v", status, body)
 	}
+
 	status, body = call(t, refreshed, http.MethodGet, lookupPath("session-input", "input-1"), nil)
-	finding, _ = body["finding"].(map[string]any)
+	finding, _ := body["finding"].(map[string]any)
 	if status != http.StatusOK || body["outcome"] != "found" || finding["receipt"] == nil || finding["source"] != "agent-postgres" {
 		t.Fatalf("input lookup = %d %+v", status, body)
 	}
@@ -592,35 +637,35 @@ func TestCreateListGetInputAndRefresh(t *testing.T) {
 	}
 }
 
-// TestCreateUnknownIsNotResent checks that an unclear creation answer is
-// reconciled by the original identity and that a retry never creates again.
-func TestCreateUnknownIsNotResent(t *testing.T) {
+// TestFirstInputReceiptIdentityMismatchIsUnknown checks that a first-input
+// receipt naming another operation never binds the draft.
+func TestFirstInputReceiptIdentityMismatchIsUnknown(t *testing.T) {
+	kv := newTestKV()
 	agent := &fakeAgent{
-		create: func(op string) (int, string) {
-			return http.StatusServiceUnavailable, `{"outcome":"unknown","stage":"commit"}`
+		firstInput: func(op, premise, text string) (int, string) {
+			return http.StatusOK, `{"outcome":"accepted","receipt":` + firstInputReceiptJSON("some-other-op", "s-1") + `}`
 		},
 		lookup: func(kind, id string) (int, string) {
-			return http.StatusOK, `{"outcome":"gap","kind":"session-create","gap":{"reason":"unknown","scope":"record"}}`
+			return http.StatusOK, `{"outcome":"gap","kind":"session-input","gap":{"reason":"unknown","scope":"record"}}`
 		},
 	}
 	agentSrv := agent.start(t)
-	srv := newHost(t, newTestKV(), agentSrv.URL)
+	srv := newHost(t, kv, agentSrv.URL)
 
-	status, body := call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": "create-1"})
-	if status != http.StatusAccepted || body["outcome"] != "unknown" || body["stage"] != "commit" {
-		t.Fatalf("create = %d %+v", status, body)
+	if status, body := call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": "draft-1"}); status != http.StatusCreated {
+		t.Fatalf("create draft = %d %+v", status, body)
 	}
-	operation, _ := body["operation"].(map[string]any)
-	if operation["id"] != "create-1" || operation["kind"] != "session-create" {
-		t.Fatalf("unknown operation = %+v", operation)
-	}
-	status, body = call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": "create-1"})
+	status, body := call(t, srv, http.MethodPost, "/api/sessions/draft-1/inputs", map[string]string{"operation_id": "input-1", "content_text": "hello"})
 	if status != http.StatusAccepted || body["outcome"] != "unknown" {
-		t.Fatalf("retry = %d %+v", status, body)
+		t.Fatalf("mismatched first-input receipt = %d %+v, want 202 unknown", status, body)
 	}
-	_, creates, _, lookups := agent.counts()
-	if creates != 1 || lookups != 2 {
-		t.Fatalf("requests = create %d lookup %d; a retry must not create", creates, lookups)
+	if got := agent.firstInputCount(); got != 1 {
+		t.Fatalf("first-input requests = %d, want 1", got)
+	}
+	status, body = call(t, srv, http.MethodGet, "/api/sessions/draft-1", nil)
+	session, _ := body["session"].(map[string]any)
+	if status != http.StatusOK || session["draft"] != true || session["binding"] != "unbound" {
+		t.Fatalf("mismatched receipt bound the draft: %d %+v", status, body)
 	}
 }
 
@@ -914,29 +959,6 @@ func TestGetRefusalKeepsAgentStatus(t *testing.T) {
 	}
 }
 
-// TestCreateReceiptIdentityMismatchIsUnknown checks that a receipt naming
-// another operation never becomes this request's created session.
-func TestCreateReceiptIdentityMismatchIsUnknown(t *testing.T) {
-	agent := &fakeAgent{
-		create: func(op string) (int, string) {
-			return http.StatusCreated, `{"outcome":"created","receipt":` + createReceiptJSON("some-other-op") + `}`
-		},
-		lookup: func(kind, id string) (int, string) {
-			return http.StatusOK, `{"outcome":"gap","kind":"session-create","gap":{"reason":"unknown","scope":"record"}}`
-		},
-	}
-	agentSrv := agent.start(t)
-	srv := newHost(t, newTestKV(), agentSrv.URL)
-
-	status, body := call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": "create-1"})
-	if status != http.StatusAccepted || body["outcome"] != "unknown" {
-		t.Fatalf("mismatched receipt create = %d %+v, want 202 unknown", status, body)
-	}
-	if _, creates, _, _ := agent.counts(); creates != 1 {
-		t.Fatalf("creates = %d, want 1", creates)
-	}
-}
-
 // TestPostRejectsSelfAssertedQuery checks the trusted-source rule on the two
 // mutation routes as well as on the reads.
 func TestPostRejectsSelfAssertedQuery(t *testing.T) {
@@ -1158,13 +1180,19 @@ func TestListAgentRefusalKeepsStatus(t *testing.T) {
 }
 
 // TestTransportFailureIsUnknownAcrossRoutes closes the Agent after the startup
-// handshake, so every forwarded call is a transport failure. All five routes
-// must answer unknown/agent-unreachable, never refused/unavailable.
+// handshake, so every forwarded call is a transport failure. The forwarded
+// routes must answer unknown/agent-unreachable, never refused/unavailable, and
+// creating a local draft must still work because it never forwards.
 func TestTransportFailureIsUnknownAcrossRoutes(t *testing.T) {
 	agent := &fakeAgent{}
 	agentSrv := agent.start(t)
 	srv := newHost(t, newTestKV(), agentSrv.URL)
 	agentSrv.Close()
+
+	status, body := call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": "draft-1"})
+	if status != http.StatusCreated || body["outcome"] != "created" {
+		t.Fatalf("create with a dead Agent = %d %+v, want 201 created", status, body)
+	}
 
 	cases := map[string]struct {
 		method string
@@ -1172,7 +1200,6 @@ func TestTransportFailureIsUnknownAcrossRoutes(t *testing.T) {
 		body   any
 		kind   string
 	}{
-		"create": {http.MethodPost, "/api/sessions", map[string]string{"operation_id": "create-1"}, ""},
 		"list":   {http.MethodGet, "/api/sessions?limit=50", nil, ""},
 		"get":    {http.MethodGet, "/api/sessions/s-1", nil, ""},
 		"input":  {http.MethodPost, "/api/sessions/s-1/inputs", map[string]string{"operation_id": "input-1", "content_text": "hello"}, ""},
@@ -1239,43 +1266,37 @@ func TestValidSessionSegment(t *testing.T) {
 	}
 }
 
-// TestUnresolvedCreationRecoveredFromIndex checks the browser-storage-loss
-// path: after the page forgets the operation id, the bounded local index still
-// names it, and the page can look it up by the original identity.
+// TestUnresolvedCreationRecoveredFromIndex keeps the legacy recovery path: a
+// store written by an earlier build may still hold an unresolved creation
+// operation, and the page recovers it by a read-only lookup of the original
+// identity. New sessions are drafts, so this route is not produced any more.
 func TestUnresolvedCreationRecoveredFromIndex(t *testing.T) {
 	kv := newTestKV()
-	lookupCalls := 0
+	legacy, err := json.Marshal(client.CreationRecord{
+		OperationID: "lost-create-1",
+		State:       client.StateUnknown,
+	})
+	if err != nil {
+		t.Fatalf("marshal legacy record: %v", err)
+	}
+	if err := kv.Put("create:v1:lost-create-1", legacy); err != nil {
+		t.Fatalf("seed legacy record: %v", err)
+	}
+	if err := kv.Put("index:v1:create:unresolved", []byte(`{"operation_ids":["lost-create-1"]}`)); err != nil {
+		t.Fatalf("seed legacy index: %v", err)
+	}
 	agent := &fakeAgent{
-		create: func(op string) (int, string) {
-			return http.StatusServiceUnavailable, `{"outcome":"unknown","stage":"commit"}`
-		},
 		list: func(limit, cursor string) (int, string) {
 			return http.StatusOK, `{"outcome":"listed","sessions":[],"has_more":false}`
 		},
 		lookup: func(kind, id string) (int, string) {
-			lookupCalls++
-			if lookupCalls == 1 {
-				// The reconciliation of the unclear creation finds nothing.
-				return http.StatusOK, `{"outcome":"gap","kind":"session-create","gap":{"reason":"unknown","scope":"record"}}`
-			}
 			return http.StatusOK, createLookupFoundJSON("lost-create-1", "s-1")
 		},
 	}
 	agentSrv := agent.start(t)
-	srv := newHost(t, kv, agentSrv.URL)
-
-	status, body := call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": "lost-create-1"})
-	if status != http.StatusAccepted || body["outcome"] != "unknown" {
-		t.Fatalf("create = %d %+v", status, body)
-	}
-	if _, creates, _, _ := agent.counts(); creates != 1 {
-		t.Fatalf("creates = %d, want 1", creates)
-	}
-
-	// A fresh handler over the same store stands for a restarted host and a
-	// browser with no localStorage: the page no longer knows the operation id.
 	restarted := newHost(t, kv, agentSrv.URL)
-	status, body = call(t, restarted, http.MethodGet, "/api/sessions?limit=50", nil)
+
+	status, body := call(t, restarted, http.MethodGet, "/api/sessions?limit=50", nil)
 	unresolved, _ := body["unresolved_creations"].([]any)
 	if status != http.StatusOK || len(unresolved) != 1 {
 		t.Fatalf("list = %d %+v", status, body)
@@ -1292,37 +1313,8 @@ func TestUnresolvedCreationRecoveredFromIndex(t *testing.T) {
 	if status != http.StatusOK || body["outcome"] != "found" || session["session_id"] != "s-1" {
 		t.Fatalf("recovery lookup = %d %+v", status, body)
 	}
-	if _, creates, _, _ := agent.counts(); creates != 1 {
-		t.Fatalf("creates = %d, the lookup must not send a second creation", creates)
-	}
-}
-
-// TestUnresolvedIndexFullRefusesCreation checks the bound at the local API:
-// a full index refuses the next creation before the Agent sees it.
-func TestUnresolvedIndexFullRefusesCreation(t *testing.T) {
-	agent := &fakeAgent{
-		create: func(op string) (int, string) {
-			return http.StatusServiceUnavailable, `{"outcome":"unknown","stage":"commit"}`
-		},
-		lookup: func(kind, id string) (int, string) {
-			return http.StatusOK, `{"outcome":"gap","kind":"session-create","gap":{"reason":"unknown","scope":"record"}}`
-		},
-	}
-	agentSrv := agent.start(t)
-	srv := newHost(t, newTestKV(), agentSrv.URL)
-
-	for i := 0; i < 50; i++ {
-		status, body := call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": fmt.Sprintf("full-%02d", i)})
-		if status != http.StatusAccepted || body["outcome"] != "unknown" {
-			t.Fatalf("create %d = %d %+v", i, status, body)
-		}
-	}
-	status, body := call(t, srv, http.MethodPost, "/api/sessions", map[string]string{"operation_id": "overflow-1"})
-	if status != http.StatusInternalServerError || body["outcome"] != "not-sent" || body["reason"] != "creation_index_full" {
-		t.Fatalf("overflow = %d %+v", status, body)
-	}
-	if _, creates, _, _ := agent.counts(); creates != 50 {
-		t.Fatalf("creates = %d, want 50; the refused operation must not reach the Agent", creates)
+	if _, creates, _, _ := agent.counts(); creates != 0 {
+		t.Fatalf("creates = %d; a lookup must not send an Agent creation", creates)
 	}
 }
 

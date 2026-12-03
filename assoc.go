@@ -89,9 +89,13 @@ func stateTransitionAllowed(from, to State) bool {
 // assoc:v1:<operation_id> before the request it describes is issued.
 //
 // It keeps the non-secret minimum a reconciliation needs: the original
-// operation identity, the session, the target agent and scope, the request
-// digest, the state, the receipt and a bounded account of the last problem. It
-// holds no body text, no credential and no secret.
+// operation identity, the session, the input mode, the target agent and scope,
+// the request digest, the state, the receipt and a bounded account of the last
+// problem. It holds no body text, no credential and no secret.
+//
+// Mode is empty for an existing-session input and "new" for a first input that
+// forms the session. The mode is part of the request digest, so the two shapes
+// can never replay as each other.
 //
 // TargetAgent and TargetScope name where the input was aimed. They are recorded
 // and digested but not sent: the development host fixes its own subject and
@@ -106,6 +110,7 @@ func stateTransitionAllowed(from, to State) bool {
 type Association struct {
 	OperationID   string          `json:"operation_id"`
 	SessionID     string          `json:"session_id"`
+	Mode          string          `json:"mode,omitempty"`
 	TargetAgent   string          `json:"target_agent"`
 	TargetScope   string          `json:"target_scope"`
 	RequestDigest string          `json:"request_digest"`
@@ -197,6 +202,9 @@ func decodeAssociation(key string, raw []byte) (Association, error) {
 	}
 	if rec.RequestDigest == "" {
 		return Association{}, fmt.Errorf("%w: %s has no request digest", ErrCorrupt, key)
+	}
+	if rec.Mode != "" && rec.Mode != "new" {
+		return Association{}, fmt.Errorf("%w: %s has unknown mode %q", ErrCorrupt, key, rec.Mode)
 	}
 	if rec.TargetAgent == "" || rec.TargetScope == "" {
 		return Association{}, fmt.Errorf("%w: %s has no target agent or scope", ErrCorrupt, key)

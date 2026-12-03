@@ -181,12 +181,23 @@ type AdmitRequest struct {
 	ContentText  string
 }
 
+// AdmitNewRequest is the first input of a new session. It names no session: the
+// Agent forms the session and admits this input in the same commit, and the
+// receipt names the new session id.
+type AdmitNewRequest struct {
+	OperationID  string
+	PremiseBasis string
+	ContentText  string
+}
+
 // AdmitResult is the classified outcome of one admission attempt. Exactly one
 // branch is used: Receipt for AdmitAccepted, Refusal for AdmitRefused, and
-// Stage or Detail otherwise.
+// Stage or Detail otherwise. SessionID is read from an accepted receipt's
+// session fact; it is the Agent session the input belongs to.
 type AdmitResult struct {
 	Kind         AdmitKind
 	Receipt      json.RawMessage
+	SessionID    string
 	Replayed     bool
 	Refusal      *Refusal
 	UnknownStage string
@@ -296,6 +307,47 @@ func (c *HostClient) Admit(ctx context.Context, req AdmitRequest) (AdmitResult, 
 		// A receipt for another identity never turns this request into an
 		// acceptance; it stays an honest unknown.
 		return AdmitResult{Kind: AdmitIndeterminate, UnknownStage: "commit", Detail: "receipt_identity_mismatch"}, nil
+	}
+	if result.Kind == AdmitAccepted {
+		result.SessionID = sessionIDFromReceipt(result.Receipt)
+	}
+	return result, nil
+}
+
+// AdmitNew posts the first input of a new session. The request names no session
+// and carries target.mode=new; the Agent forms the session and admits the input
+// in one commit. The returned receipt names the new session, so a caller can
+// bind its local draft to it. The classification and identity check are the same
+// as Admit's.
+func (c *HostClient) AdmitNew(ctx context.Context, req AdmitNewRequest) (AdmitResult, error) {
+	if err := validateLabel("operation id", req.OperationID); err != nil {
+		return AdmitResult{}, err
+	}
+	body, err := json.Marshal(admitFirstInputBody{
+		ContractVersion: hostContractVersion,
+		OperationID:     req.OperationID,
+		Target:          inputTarget{Mode: "new"},
+		PremiseBasis:    req.PremiseBasis,
+		ContentText:     req.ContentText,
+	})
+	if err != nil {
+		return AdmitResult{}, fmt.Errorf("client sender: encode first input: %w", err)
+	}
+	status, raw, err := c.do(ctx, http.MethodPost, c.endpoint("/sessions/inputs", nil), body, true)
+	if err != nil {
+		return AdmitResult{}, err
+	}
+	result := classifyAdmit(status, raw)
+	if result.Kind == AdmitAccepted && !receiptMatches(result.Receipt, hostKindSessionInput, req.OperationID) {
+		return AdmitResult{Kind: AdmitIndeterminate, UnknownStage: "commit", Detail: "receipt_identity_mismatch"}, nil
+	}
+	if result.Kind == AdmitAccepted {
+		result.SessionID = sessionIDFromReceipt(result.Receipt)
+		if result.SessionID == "" {
+			// A first input that names no session cannot be bound; it stays an
+			// honest unknown instead of a silent half-acceptance.
+			return AdmitResult{Kind: AdmitIndeterminate, UnknownStage: "commit", Detail: "receipt_without_session"}, nil
+		}
 	}
 	return result, nil
 }
@@ -590,4 +642,42 @@ type admitInputBody struct {
 	OperationID     string `json:"operation_id"`
 	PremiseBasis    string `json:"premise_basis"`
 	ContentText     string `json:"content_text"`
+}
+
+// inputTarget is the typed target branch of an input request. Only mode new is
+// sent here: an existing-session input names its session in the path.
+type inputTarget struct {
+	Mode string `json:"mode"`
+}
+
+// admitFirstInputBody is the whole request body of POST /sessions/inputs. It
+// carries no session id: the Agent forms the session in the same commit.
+type admitFirstInputBody struct {
+	ContractVersion string      `json:"contract_version"`
+	OperationID     string      `json:"operation_id"`
+	Target          inputTarget `json:"target"`
+	PremiseBasis    string      `json:"premise_basis"`
+	ContentText     string      `json:"content_text"`
+}
+
+// receiptSessionView is the session fact of a contract receipt. Only the id is
+// used here; the receipt itself is stored and returned verbatim.
+type receiptSessionView struct {
+	Session struct {
+		SessionID string `json:"session_id"`
+	} `json:"session"`
+}
+
+// sessionIDFromReceipt reads the session id of an accepted receipt. A missing or
+// unreadable session fact returns the empty string; the caller then treats the
+// answer as unknown instead of inventing one.
+func sessionIDFromReceipt(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var view receiptSessionView
+	if json.Unmarshal(raw, &view) != nil {
+		return ""
+	}
+	return view.Session.SessionID
 }

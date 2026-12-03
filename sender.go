@@ -48,8 +48,11 @@ type KVStore interface {
 	Put(key string, value []byte) error
 }
 
-// SendRequest is one session input addressed to an existing session. It is the
-// whole request: the sender digests it and never rewrites it afterwards.
+// SendRequest is one session input. For an existing session it names the
+// session; for the first input of a new session Mode is "new" and SessionID is
+// empty, because the Agent forms the session and admits the input in one
+// commit. It is the whole request: the sender digests it and never rewrites it
+// afterwards.
 //
 // TargetAgent and TargetScope are the non-secret labels of the agent and scope
 // the input is aimed at. They are persisted with the association before the
@@ -59,6 +62,7 @@ type KVStore interface {
 type SendRequest struct {
 	OperationID  string
 	SessionID    string
+	Mode         string
 	TargetAgent  string
 	TargetScope  string
 	PremiseBasis string
@@ -72,17 +76,26 @@ func (r SendRequest) validate() error {
 	if err := validateLabel("operation id", r.OperationID); err != nil {
 		return err
 	}
-	if err := validateLabel("session id", r.SessionID); err != nil {
-		return err
-	}
-	if err := validatePathSegment("session id", r.SessionID); err != nil {
-		return err
-	}
 	if err := validateLabel("target agent", r.TargetAgent); err != nil {
 		return err
 	}
 	if err := validateLabel("target scope", r.TargetScope); err != nil {
 		return err
+	}
+	switch r.Mode {
+	case "":
+		if err := validateLabel("session id", r.SessionID); err != nil {
+			return err
+		}
+		if err := validatePathSegment("session id", r.SessionID); err != nil {
+			return err
+		}
+	case "new":
+		if r.SessionID != "" {
+			return fmt.Errorf("client sender: a new-session input must not name a session")
+		}
+	default:
+		return fmt.Errorf("client sender: unknown input mode %q", r.Mode)
 	}
 	if r.PremiseBasis == "" {
 		return fmt.Errorf("client sender: premise basis is empty")
@@ -95,9 +108,12 @@ func (r SendRequest) validate() error {
 
 // digest returns the request digest stored with the association. It covers the
 // whole request, so reusing an operation id for different content is detected
-// instead of silently overwriting the binding.
+// instead of silently overwriting the binding. An existing-session request
+// keeps the original field list, so associations stored by an earlier build
+// still reconcile; a new-session request adds its mode, so the two shapes can
+// never be mistaken for each other.
 func (r SendRequest) digest() string {
-	return fieldDigest([]string{
+	fields := []string{
 		hostContractVersion,
 		hostKindSessionInput,
 		r.OperationID,
@@ -106,7 +122,11 @@ func (r SendRequest) digest() string {
 		r.TargetScope,
 		r.PremiseBasis,
 		r.ContentText,
-	})
+	}
+	if r.Mode == "new" {
+		fields = append(fields, "mode:new")
+	}
+	return fieldDigest(fields)
 }
 
 // contentDigest is the non-secret fingerprint of the content text. It is stored
@@ -132,9 +152,16 @@ func fieldDigest(fields []string) string {
 }
 
 // conflictReason names which part of a replay differs from the stored binding,
-// using the closed refusal reasons of the contract.
+// using the closed refusal reasons of the contract. A new-session association
+// has no request session id: the Agent assigns it, so it is not compared.
 func (r SendRequest) conflictReason(rec Association) string {
-	if rec.SessionID != r.SessionID || rec.TargetAgent != r.TargetAgent || rec.TargetScope != r.TargetScope {
+	if r.Mode != rec.Mode {
+		return "target_mismatch"
+	}
+	if rec.TargetAgent != r.TargetAgent || rec.TargetScope != r.TargetScope {
+		return "target_mismatch"
+	}
+	if r.Mode != "new" && rec.SessionID != r.SessionID {
 		return "target_mismatch"
 	}
 	if rec.PremiseDigest != "" && rec.PremiseDigest != r.premiseDigest() {
@@ -227,6 +254,7 @@ func (s *Sender) Send(ctx context.Context, req SendRequest) (Association, error)
 		rec = Association{
 			OperationID:   req.OperationID,
 			SessionID:     req.SessionID,
+			Mode:          req.Mode,
 			TargetAgent:   req.TargetAgent,
 			TargetScope:   req.TargetScope,
 			RequestDigest: digest,
@@ -251,12 +279,21 @@ func (s *Sender) Send(ctx context.Context, req SendRequest) (Association, error)
 	}
 	rec = issued
 
-	result, err := s.client.Admit(ctx, AdmitRequest{
-		OperationID:  req.OperationID,
-		SessionID:    req.SessionID,
-		PremiseBasis: req.PremiseBasis,
-		ContentText:  req.ContentText,
-	})
+	var result AdmitResult
+	if req.Mode == "new" {
+		result, err = s.client.AdmitNew(ctx, AdmitNewRequest{
+			OperationID:  req.OperationID,
+			PremiseBasis: req.PremiseBasis,
+			ContentText:  req.ContentText,
+		})
+	} else {
+		result, err = s.client.Admit(ctx, AdmitRequest{
+			OperationID:  req.OperationID,
+			SessionID:    req.SessionID,
+			PremiseBasis: req.PremiseBasis,
+			ContentText:  req.ContentText,
+		})
+	}
 	if err != nil {
 		return s.markUnknown(ctx, rec, "admit: "+err.Error(), "")
 	}
@@ -264,6 +301,12 @@ func (s *Sender) Send(ctx context.Context, req SendRequest) (Association, error)
 	case AdmitAccepted:
 		rec.State = StateAccepted
 		rec.Receipt = result.Receipt
+		if req.Mode == "new" && result.SessionID != "" {
+			// The Agent named the session the first input formed. Keeping it on
+			// the association is local, non-secret provenance; the draft binding
+			// is still the caller's record.
+			rec.SessionID = result.SessionID
+		}
 		rec.RefusalCode = ""
 		rec.RefusalReason = ""
 		rec.UnknownStage = ""
@@ -314,6 +357,9 @@ func (s *Sender) reconcile(ctx context.Context, rec Association) (Association, e
 	case result.Kind == LookupFound:
 		rec.State = StateAccepted
 		rec.Receipt = result.Receipt
+		if rec.SessionID == "" {
+			rec.SessionID = sessionIDFromReceipt(result.Receipt)
+		}
 		rec.RefusalCode = ""
 		rec.RefusalReason = ""
 		rec.UnknownStage = ""
