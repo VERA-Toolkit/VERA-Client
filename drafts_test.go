@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -189,8 +190,12 @@ func TestDraftRecordHoldsNoBody(t *testing.T) {
 
 // TestDraftJournalSurvivesRealStoreReopen checks that a draft lands in the
 // existing SQLite entries table and is readable after the store is closed and
-// reopened from the same directory.
+// reopened from the same directory. The store's location gate is Windows-only,
+// so the real reopen path is exercised there and skipped elsewhere.
 func TestDraftJournalSurvivesRealStoreReopen(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skipf("client store location validation is Windows-only; real reopen is not exercised on %s", runtime.GOOS)
+	}
 	dir := testStoreDir(t)
 	store, _, err := Open(dir)
 	if err != nil {
