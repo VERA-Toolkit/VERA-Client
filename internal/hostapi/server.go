@@ -100,6 +100,7 @@ func NewHandler(cfg Config) (http.Handler, error) {
 	h := &handler{
 		host:             host,
 		journal:          client.NewSessionJournal(cfg.Store),
+		drafts:           client.NewDraftJournal(cfg.Store),
 		sessions:         client.NewSessionLifecycle(cfg.Store, host),
 		sender:           client.NewSender(cfg.Store, host),
 		listenAddr:       cfg.ListenAddr,
@@ -121,6 +122,7 @@ func NewHandler(cfg Config) (http.Handler, error) {
 type handler struct {
 	host     *client.HostClient
 	journal  *client.SessionJournal
+	drafts   *client.DraftJournal
 	sessions *client.SessionLifecycle
 	sender   *client.Sender
 
@@ -252,6 +254,7 @@ func (h *handler) page(w http.ResponseWriter, r *http.Request) {
 
 type createRequest struct {
 	OperationID string `json:"operation_id,omitempty"`
+	Title       string `json:"title,omitempty"`
 }
 
 type inputRequest struct {
@@ -301,20 +304,35 @@ type notSentResponse struct {
 	Reason  string `json:"reason"`
 }
 
+// draftView is the local new-session draft. It is not an Agent fact and carries
+// no receipt: only the local id, the optional title, the times and the binding
+// state. No body text or credential is stored in or returned from a draft.
+type draftView struct {
+	DraftID     string `json:"draft_id"`
+	Title       string `json:"title"`
+	CreatedAt   string `json:"created_at"`
+	Binding     string `json:"binding"`
+	LastRefusal string `json:"last_refusal,omitempty"`
+}
+
 // createResponse is the created or replayed branch of POST /api/sessions. The
-// receipt is the Agent's receipt verbatim, so it carries no local field.
+// Agent is not contacted: the answer names the local draft.
 type createResponse struct {
-	Outcome string          `json:"outcome"`
-	Receipt json.RawMessage `json:"receipt"`
+	Outcome string     `json:"outcome"`
+	Draft   *draftView `json:"draft"`
 }
 
 // sessionView is one directory entry: the Agent's session fact plus what this
-// client knows locally.
+// client knows locally. A local draft is shown with Draft set and binding
+// unbound; it is not an Agent session yet.
 type sessionView struct {
-	SessionID string     `json:"session_id"`
-	Title     string     `json:"title"`
-	CreatedAt string     `json:"created_at"`
-	Local     *localView `json:"local,omitempty"`
+	SessionID   string     `json:"session_id"`
+	Title       string     `json:"title"`
+	CreatedAt   string     `json:"created_at"`
+	Draft       bool       `json:"draft,omitempty"`
+	Binding     string     `json:"binding,omitempty"`
+	LastRefusal string     `json:"last_refusal,omitempty"`
+	Local       *localView `json:"local,omitempty"`
 }
 
 // localInputView is the contract's non-secret local input reference: identity
@@ -356,6 +374,15 @@ type listResponse struct {
 	// distinguishable from a failed read.
 	UnresolvedCreations      []unresolvedView `json:"unresolved_creations"`
 	UnresolvedCreationsError string           `json:"unresolved_creations_error,omitempty"`
+	// DraftsError reports a local draft index that could not be read. It is
+	// separate from the Agent page, so an unreadable draft index never hides an
+	// Agent session.
+	DraftsError string `json:"drafts_error,omitempty"`
+	// AgentError is set when the Agent page could not be read but the local
+	// drafts are still returned: agent_instance_not_pinned,
+	// agent_instance_changed or agent-unreachable. Its presence means Sessions
+	// holds local drafts only.
+	AgentError string `json:"agent_error,omitempty"`
 }
 
 // getResponse is the found or gap branch of GET /api/sessions/{id}.
@@ -454,8 +481,9 @@ func (h *handler) health(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// createSession stores the creation identity, forwards it, and answers with the
-// contract's created/replayed/refused/not-sent/unknown branch.
+// createSession stores a local draft and answers created or replayed. It never
+// contacts the Agent: the draft becomes a session only when its first input is
+// admitted.
 func (h *handler) createSession(w http.ResponseWriter, r *http.Request) {
 	if rejectSelfAssertedQuery(w, r) {
 		return
@@ -463,6 +491,11 @@ func (h *handler) createSession(w http.ResponseWriter, r *http.Request) {
 	var req createRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_json")
+		return
+	}
+	title := strings.TrimSpace(req.Title)
+	if !validDraftTitle(title) {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_title")
 		return
 	}
 	operationID := strings.TrimSpace(req.OperationID)
@@ -474,83 +507,80 @@ func (h *handler) createSession(w http.ResponseWriter, r *http.Request) {
 		}
 		operationID = id
 	}
-	if !validLabel(operationID) {
+	// The operation id becomes the draft id, which is also the selectable path
+	// segment (/api/sessions/{id}), so it must be safe as one segment.
+	if !validSessionSegment(operationID) {
 		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_operation_id")
 		return
 	}
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if !h.ensureAgentInstance(r.Context()) {
-		writeRefused(w, http.StatusBadGateway, "unavailable", "agent_instance_not_pinned")
-		return
-	}
-	rec, err := h.sessions.Create(r.Context(), operationID)
-	h.writeCreation(w, rec, err)
-}
-
-// writeCreation maps one durable creation record to the L2 branches.
-func (h *handler) writeCreation(w http.ResponseWriter, rec client.CreationRecord, err error) {
-	if errors.Is(err, client.ErrCreationNotSent) {
+	draft, err := h.drafts.CreateDraft(operationID, title)
+	if err != nil {
 		reason := "association_not_durable"
-		if errors.Is(err, client.ErrCreationIndexFull) {
+		if errors.Is(err, client.ErrDraftIndexFull) {
 			reason = "creation_index_full"
 		}
 		writeNotSent(w, reason)
 		return
 	}
-	switch rec.State {
-	case client.StateAccepted:
-		if len(rec.Receipt) == 0 {
-			// An accepted identity without a stored receipt cannot answer the
-			// contract's replayed branch honestly.
-			writeUnknown(w, http.StatusAccepted, "commit", newOperation("session-create", rec.OperationID))
-			return
-		}
-		status, outcome := http.StatusCreated, "created"
-		if rec.Replayed {
-			status, outcome = http.StatusOK, "replayed"
-		}
-		writeJSON(w, status, createResponse{Outcome: outcome, Receipt: rec.Receipt})
-	case client.StateFailed:
-		h.writeCreationRefusal(w, rec)
-	default:
-		if rec.State == "" || rec.State == client.StatePending {
-			// A pending record without a sent marker proves zero requests, even
-			// when a later local write failed.
-			writeNotSent(w, "association_not_durable")
-			return
-		}
-		if rec.State == client.StateSent {
-			// The record was marked sent but this call did not reach the Agent
-			// (a local index write failed), so the commit is simply unknown; it
-			// would be misleading to report the Agent as unreachable.
-			writeUnknown(w, http.StatusAccepted, "commit", newOperation("session-create", rec.OperationID))
-			return
-		}
-		switch rec.UnknownStage {
-		case "preflight", "storage":
-			writeTechnicalUnknown(w, http.StatusServiceUnavailable, "storage")
-		case "commit":
-			writeUnknown(w, http.StatusAccepted, "commit", newOperation("session-create", rec.OperationID))
-		default:
-			writeTechnicalUnknown(w, http.StatusBadGateway, "agent-unreachable")
-		}
+	status, outcome := http.StatusCreated, "created"
+	if draft.Replayed {
+		status, outcome = http.StatusOK, "replayed"
+	}
+	writeJSON(w, status, createResponse{Outcome: outcome, Draft: draftViewOf(draft)})
+}
+
+// draftViewOf renders one stored draft. The title stays empty when the caller
+// omitted it; only the list gives an unbound draft a temporary display name.
+func draftViewOf(draft client.Draft) *draftView {
+	return &draftView{
+		DraftID:     draft.DraftID,
+		Title:       draft.Title,
+		CreatedAt:   draft.CreatedAt,
+		Binding:     draft.Binding,
+		LastRefusal: draft.LastRefusal,
 	}
 }
 
-// writeCreationRefusal maps a definite creation refusal, keeping the Agent's
-// reason and mapping an instance mismatch to the fail-closed 502.
-func (h *handler) writeCreationRefusal(w http.ResponseWriter, rec client.CreationRecord) {
-	refusal := &client.Refusal{Code: rec.RefusalCode, Reason: rec.RefusalReason}
-	if client.AgentInstanceMismatch(refusal) {
-		writeRefused(w, http.StatusBadGateway, "unavailable", "agent_instance_changed")
-		return
+// draftSessionView renders an unbound draft as a new-session list entry. The
+// draft id stands in for the session id until the first input binds a real one.
+func draftSessionView(draft client.Draft) sessionView {
+	title := draft.Title
+	if title == "" {
+		title = "New session " + shortIdentifier(draft.DraftID)
 	}
-	if refusal.Code == "" {
-		refusal.Code = "invalid"
+	return sessionView{
+		SessionID:   draft.DraftID,
+		Title:       title,
+		CreatedAt:   draft.CreatedAt,
+		Draft:       true,
+		Binding:     client.DraftBindingUnbound,
+		LastRefusal: draft.LastRefusal,
 	}
-	writeRefused(w, refusalStatus(refusal.Code), refusal.Code, refusal.Reason)
+}
+
+// draftSessionViewPtr is draftSessionView as the optional found branch payload.
+func draftSessionViewPtr(draft client.Draft) *sessionView {
+	view := draftSessionView(draft)
+	return &view
+}
+
+// shortIdentifier renders the first eight bytes of an id for a display name.
+func shortIdentifier(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}
+
+// validDraftTitle accepts an empty title or a bounded control-free label.
+func validDraftTitle(title string) bool {
+	if title == "" {
+		return true
+	}
+	return len(title) <= maxLabelBytes && strings.IndexFunc(title, unicode.IsControl) < 0
 }
 
 // listSessions forwards one bounded Agent page and merges only the local state
@@ -571,23 +601,58 @@ func (h *handler) listSessions(w http.ResponseWriter, r *http.Request) {
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
+
+	cursor := r.URL.Query().Get("cursor")
+	out := listResponse{Outcome: "listed", Sessions: []sessionView{}, UnresolvedCreations: []unresolvedView{}}
+	// Local drafts are a local fact. Read them before the Agent so an
+	// unavailable Agent cannot hide the new sessions the user may select; they
+	// are merged only on the first page, so the Agent cursor still addresses the
+	// Agent directory.
+	if cursor == "" {
+		drafts, draftErr := h.drafts.UnboundDrafts()
+		if draftErr != nil {
+			out.DraftsError = client.OneLine(draftErr.Error())
+		}
+		out.Sessions = draftSessionViews(drafts)
+	}
+	// localOnly answers with the local drafts and the Agent failure instead of a
+	// bare 502, unless there is nothing local to show.
+	localOnly := func(agentError string) bool {
+		if len(out.Sessions) == 0 && out.DraftsError == "" {
+			return false
+		}
+		out.AgentError = agentError
+		writeJSON(w, http.StatusOK, out)
+		return true
+	}
+
 	if !h.ensureAgentInstance(r.Context()) {
+		if localOnly("agent_instance_not_pinned") {
+			return
+		}
 		writeRefused(w, http.StatusBadGateway, "unavailable", "agent_instance_not_pinned")
 		return
 	}
-	result, err := h.host.ListSessions(r.Context(), limit, r.URL.Query().Get("cursor"))
+	result, err := h.host.ListSessions(r.Context(), limit, cursor)
 	if err != nil {
+		if localOnly("agent-unreachable") {
+			return
+		}
 		writeTechnicalUnknown(w, http.StatusBadGateway, "agent-unreachable")
 		return
 	}
-	out := listResponse{Outcome: "listed", Sessions: []sessionView{}, UnresolvedCreations: []unresolvedView{}}
 	switch result.Kind {
 	case client.SessionListOK:
 	case client.SessionListRefused:
 		if client.AgentInstanceMismatch(result.Refusal) {
+			if localOnly("agent_instance_changed") {
+				return
+			}
 			writeRefused(w, http.StatusBadGateway, "unavailable", "agent_instance_changed")
 			return
 		}
+		// A domain refusal is about the Agent page itself, not about the local
+		// drafts; keep its closed status and code.
 		code, reason := "unavailable", ""
 		if result.Refusal != nil {
 			if result.Refusal.Code != "" {
@@ -598,11 +663,13 @@ func (h *handler) listSessions(w http.ResponseWriter, r *http.Request) {
 		writeRefused(w, refusalStatus(code), code, reason)
 		return
 	default:
+		if localOnly("agent-unreachable") {
+			return
+		}
 		writeTechnicalUnknown(w, http.StatusBadGateway, "agent-unreachable")
 		return
 	}
 
-	out.Sessions = make([]sessionView, 0, len(result.Page.Sessions))
 	for _, s := range result.Page.Sessions {
 		out.Sessions = append(out.Sessions, sessionView{
 			SessionID: s.SessionID,
@@ -634,13 +701,37 @@ func (h *handler) listSessions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// draftSessionViews renders the unbound drafts as new-session list entries.
+func draftSessionViews(drafts []client.Draft) []sessionView {
+	out := make([]sessionView, 0, len(drafts))
+	for _, draft := range drafts {
+		out = append(out, draftSessionView(draft))
+	}
+	return out
+}
+
 // getSession reads one session from the Agent and answers the contract's found
-// or gap branch. A selection/refresh never creates a session.
+// or gap branch. A local draft is answered from the store without contacting the
+// Agent; a bound draft resolves to its Agent session. A selection/refresh never
+// creates a session.
 func (h *handler) getSession(w http.ResponseWriter, r *http.Request) {
 	sessionID := r.PathValue("id")
 	if !validSessionSegment(sessionID) {
 		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_session_id")
 		return
+	}
+
+	draft, found, err := h.drafts.LoadDraft(sessionID)
+	if err != nil {
+		writeTechnicalUnknown(w, http.StatusServiceUnavailable, "storage")
+		return
+	}
+	if found {
+		if !draft.Bound() {
+			writeJSON(w, http.StatusOK, getResponse{Outcome: "found", Session: draftSessionViewPtr(draft)})
+			return
+		}
+		sessionID = draft.BoundSessionID()
 	}
 
 	h.mu.Lock()
@@ -722,6 +813,72 @@ func (h *handler) sendInput(w http.ResponseWriter, r *http.Request) {
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
+
+	// A draft id names a local new session: its first input forms the Agent
+	// session. A bound draft resolves to its Agent session id.
+	draft, found, draftErr := h.drafts.LoadDraft(sessionID)
+	if draftErr != nil {
+		writeNotSent(w, "association_unreadable")
+		return
+	}
+	if found {
+		if !draft.Bound() {
+			h.sendFirstInput(w, r, draft, operationID, premiseBasis, req.ContentText)
+			return
+		}
+		sessionID = draft.BoundSessionID()
+	}
+	h.sendExistingInput(w, r, sessionID, operationID, premiseBasis, req.ContentText)
+}
+
+// sendFirstInput sends the one request that forms a new Agent session and
+// admits its first input. The draft's stored operation identity always wins, so
+// a retry or a restart cannot send a second new-session request. The draft
+// stays unbound unless an accepted receipt (or the identity lookup) names a
+// session.
+func (h *handler) sendFirstInput(w http.ResponseWriter, r *http.Request, draft client.Draft, candidateOperationID, premiseBasis, contentText string) {
+	operationID, err := h.drafts.EnsureFirstInputOperation(draft.DraftID, candidateOperationID)
+	if err != nil {
+		writeNotSent(w, "association_not_durable")
+		return
+	}
+	if !h.ensureAgentInstance(r.Context()) {
+		writeRefused(w, http.StatusBadGateway, "unavailable", "agent_instance_not_pinned")
+		return
+	}
+	assoc, sendErr := h.sender.Send(r.Context(), client.SendRequest{
+		OperationID:  operationID,
+		Mode:         "new",
+		TargetAgent:  agentLabel,
+		TargetScope:  scopeLabel,
+		PremiseBasis: premiseBasis,
+		ContentText:  contentText,
+	})
+	if errors.Is(sendErr, client.ErrAssociationConflict) {
+		writeRefused(w, http.StatusConflict, "conflict", conflictReason(sendErr))
+		return
+	}
+	if errors.Is(sendErr, client.ErrNotSent) {
+		writeNotSent(w, "association_not_durable")
+		return
+	}
+	if assoc.State == client.StateFailed {
+		// A definite refusal proves this identity formed nothing. Release it so
+		// a corrected retry can use a fresh operation id instead of replaying
+		// the same terminal refusal forever. The refusal is kept on the draft as
+		// a verifiable fact for the page.
+		refusal := (&client.Refusal{Code: assoc.RefusalCode, Reason: assoc.RefusalReason}).Label()
+		if clearErr := h.drafts.ClearFirstInputOperation(draft.DraftID, refusal); clearErr != nil {
+			log.Printf("hostapi: could not release the failed first-input identity: %v", clearErr)
+		}
+	}
+	h.writeInputResult(w, assoc, operationID, "", func(sessionID string) error {
+		return h.drafts.BindDraft(draft.DraftID, sessionID)
+	})
+}
+
+// sendExistingInput sends one input to an existing Agent session.
+func (h *handler) sendExistingInput(w http.ResponseWriter, r *http.Request, sessionID, operationID, premiseBasis, contentText string) {
 	if !h.ensureAgentInstance(r.Context()) {
 		writeRefused(w, http.StatusBadGateway, "unavailable", "agent_instance_not_pinned")
 		return
@@ -749,24 +906,38 @@ func (h *handler) sendInput(w http.ResponseWriter, r *http.Request) {
 		TargetAgent:  agentLabel,
 		TargetScope:  scopeLabel,
 		PremiseBasis: premiseBasis,
-		ContentText:  req.ContentText,
+		ContentText:  contentText,
 	})
 	if errors.Is(sendErr, client.ErrAssociationConflict) {
-		reason := "content_mismatch"
-		var conflict *client.AssociationConflictError
-		if errors.As(sendErr, &conflict) && conflict.Reason != "" {
-			reason = conflict.Reason
-		}
-		writeRefused(w, http.StatusConflict, "conflict", reason)
+		writeRefused(w, http.StatusConflict, "conflict", conflictReason(sendErr))
 		return
 	}
 	if errors.Is(sendErr, client.ErrNotSent) {
 		writeNotSent(w, "association_not_durable")
 		return
 	}
+	h.writeInputResult(w, assoc, operationID, sessionID, nil)
+}
 
+// writeInputResult maps one durable association to the L2 branches. bind, when
+// non-nil, records the first input's draft binding before the acceptance is
+// answered; a failed bind keeps the answer unknown so a retry can bind again.
+func (h *handler) writeInputResult(w http.ResponseWriter, assoc client.Association, operationID, sessionID string, bind func(string) error) {
+	if assoc.SessionID != "" {
+		sessionID = assoc.SessionID
+	}
 	switch assoc.State {
 	case client.StateAccepted:
+		if sessionID == "" {
+			writeUnknown(w, http.StatusAccepted, "commit", newOperation("session-input", operationID))
+			return
+		}
+		if bind != nil {
+			if err := bind(sessionID); err != nil {
+				writeUnknown(w, http.StatusAccepted, "commit", newOperation("session-input", operationID))
+				return
+			}
+		}
 		_, _ = h.journal.NoteInput(sessionID, operationID, client.StateAccepted, "")
 		if len(assoc.Receipt) == 0 {
 			writeUnknown(w, http.StatusAccepted, "commit", newOperation("session-input", operationID))
@@ -778,7 +949,9 @@ func (h *handler) sendInput(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, inputResponse{Outcome: outcome, Receipt: assoc.Receipt})
 	case client.StateFailed:
-		_, _ = h.journal.NoteInput(sessionID, operationID, client.StateFailed, assoc.LastError)
+		if sessionID != "" {
+			_, _ = h.journal.NoteInput(sessionID, operationID, client.StateFailed, assoc.LastError)
+		}
 		refusal := &client.Refusal{Code: assoc.RefusalCode, Reason: assoc.RefusalReason}
 		if client.AgentInstanceMismatch(refusal) {
 			writeRefused(w, http.StatusBadGateway, "unavailable", "agent_instance_changed")
@@ -789,7 +962,9 @@ func (h *handler) sendInput(w http.ResponseWriter, r *http.Request) {
 		}
 		writeRefused(w, refusalStatus(refusal.Code), refusal.Code, refusal.Reason)
 	default:
-		_, _ = h.journal.NoteInput(sessionID, operationID, client.StateUnknown, assoc.LastError)
+		if sessionID != "" {
+			_, _ = h.journal.NoteInput(sessionID, operationID, client.StateUnknown, assoc.LastError)
+		}
 		// A storage/preflight unknown proves the Agent did not write the input;
 		// an explicit commit unknown stays 202; anything else is a transport or
 		// unreadable call and is reported as agent-unreachable.
@@ -802,6 +977,15 @@ func (h *handler) sendInput(w http.ResponseWriter, r *http.Request) {
 			writeTechnicalUnknown(w, http.StatusBadGateway, "agent-unreachable")
 		}
 	}
+}
+
+// conflictReason names the part of a replayed identity that no longer matches.
+func conflictReason(err error) string {
+	var conflict *client.AssociationConflictError
+	if errors.As(err, &conflict) && conflict.Reason != "" {
+		return conflict.Reason
+	}
+	return "content_mismatch"
 }
 
 // lookup forwards one original-identity lookup. It is read-only on both sides:

@@ -96,6 +96,7 @@ func TestDecodeAssociationRejects(t *testing.T) {
 		"no state":          {associationKey("op-1"), `{"operation_id":"op-1","target_agent":"a","target_scope":"s","request_digest":"d"}`},
 		"no target agent":   {associationKey("op-1"), `{"operation_id":"op-1","target_scope":"s","request_digest":"d","state":"pending"}`},
 		"no target scope":   {associationKey("op-1"), `{"operation_id":"op-1","target_agent":"a","request_digest":"d","state":"pending"}`},
+		"unknown mode":      {associationKey("op-1"), `{"operation_id":"op-1","target_agent":"a","target_scope":"s","request_digest":"d","state":"pending","mode":"reuse"}`},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -179,6 +180,61 @@ func TestSendRequestDigest(t *testing.T) {
 	split := SendRequest{OperationID: "op-1", SessionID: "a", TargetAgent: "a", TargetScope: "s", PremiseBasis: "bc", ContentText: "d"}
 	if joined.digest() == split.digest() {
 		t.Fatalf("digest does not separate field boundaries")
+	}
+}
+
+// TestSendRequestModeValidationAndDigest checks the closed input-mode set and
+// that the mode participates in the digest.
+func TestSendRequestModeValidationAndDigest(t *testing.T) {
+	if err := testSendRequest().validate(); err != nil {
+		t.Fatalf("existing-session request = %v", err)
+	}
+
+	fresh := testSendRequest()
+	fresh.Mode = "new"
+	fresh.SessionID = ""
+	if err := fresh.validate(); err != nil {
+		t.Fatalf("new-session request = %v, want valid", err)
+	}
+
+	withSession := testSendRequest()
+	withSession.Mode = "new"
+	if err := withSession.validate(); err == nil {
+		t.Fatalf("a new-session request naming a session was accepted")
+	}
+
+	unknown := testSendRequest()
+	unknown.Mode = "reuse"
+	if err := unknown.validate(); err == nil {
+		t.Fatalf("an unknown input mode was accepted")
+	}
+
+	// With the session id held empty, the mode alone still changes the digest.
+	emptyExisting := SendRequest{OperationID: "op-1", TargetAgent: "a", TargetScope: "s", PremiseBasis: "c", ContentText: "d"}
+	emptyNew := emptyExisting
+	emptyNew.Mode = "new"
+	if emptyExisting.digest() == emptyNew.digest() {
+		t.Fatalf("the digest does not cover the input mode")
+	}
+	if fresh.digest() == testSendRequest().digest() {
+		t.Fatalf("the new-session digest equals the existing-session digest")
+	}
+
+	// A stored mode survives a round trip and an unknown one is corruption.
+	raw, err := encodeAssociation(Association{
+		OperationID:   "op-1",
+		Mode:          "new",
+		TargetAgent:   "a",
+		TargetScope:   "s",
+		RequestDigest: "d",
+		State:         StatePending,
+	})
+	if err != nil {
+		t.Fatalf("encodeAssociation: %v", err)
+	}
+	decoded, err := decodeAssociation(associationKey("op-1"), raw)
+	if err != nil || decoded.Mode != "new" {
+		t.Fatalf("mode round trip = %+v, %v", decoded, err)
 	}
 }
 

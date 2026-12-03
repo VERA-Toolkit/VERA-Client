@@ -65,13 +65,15 @@ func newTestHost(t *testing.T) *testHost {
 		lookupBody:   `{"outcome":"found","kind":"session-input","finding":{"receipt":` + testReceiptJSON + `,"observed_at":"2026-01-01T00:00:02Z","coverage":["record"],"source":"agent-postgres"}}`,
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /sessions/{id}/inputs", func(w http.ResponseWriter, r *http.Request) {
+	admit := func(w http.ResponseWriter, r *http.Request) {
 		h.record(r, "admit")
 		h.mu.Lock()
 		status, body := h.admitStatus, h.admitBody
 		h.mu.Unlock()
 		writeTestResponse(w, status, body)
-	})
+	}
+	mux.HandleFunc("POST /sessions/{id}/inputs", admit)
+	mux.HandleFunc("POST "+HostRouteFirstInput, admit)
 	mux.HandleFunc("GET /lookup", func(w http.ResponseWriter, r *http.Request) {
 		h.record(r, "lookup")
 		h.mu.Lock()
@@ -961,4 +963,62 @@ func (k *failingKV) Put(key string, value []byte) error {
 func (k *failingKV) value(key string) ([]byte, bool) {
 	v, ok := k.data[key]
 	return v, ok
+}
+
+// TestSenderDoesNotReplayAcrossModes proves that an existing-session association
+// and a first-input association cannot be replayed as each other.
+func TestSenderDoesNotReplayAcrossModes(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("existing association rejects a new-mode replay", func(t *testing.T) {
+		host := newTestHost(t)
+		sender, _ := newTestSender(t, host)
+		if _, err := sender.Send(ctx, testSendRequest()); err != nil {
+			t.Fatalf("existing Send = %v", err)
+		}
+
+		fresh := testSendRequest()
+		fresh.Mode = "new"
+		fresh.SessionID = ""
+		_, err := sender.Send(ctx, fresh)
+		var conflict *AssociationConflictError
+		if !errors.As(err, &conflict) || conflict.Reason != "target_mismatch" {
+			t.Fatalf("new-mode replay = %v, want target_mismatch", err)
+		}
+		if admits, _ := host.counts(); admits != 1 {
+			t.Fatalf("admits = %d; the replay must not reach the host", admits)
+		}
+	})
+
+	t.Run("new association rejects an existing-mode replay", func(t *testing.T) {
+		host := newTestHost(t)
+		sender, _ := newTestSender(t, host)
+		fresh := testSendRequest()
+		fresh.Mode = "new"
+		fresh.SessionID = ""
+		if err := sender.store(associationKey("op-1"), Association{
+			OperationID:   fresh.OperationID,
+			Mode:          "new",
+			TargetAgent:   fresh.TargetAgent,
+			TargetScope:   fresh.TargetScope,
+			RequestDigest: fresh.digest(),
+			ContentDigest: fresh.contentDigest(),
+			PremiseDigest: fresh.premiseDigest(),
+			State:         StateAccepted,
+			CreatedAt:     "2026-01-01T00:00:00Z",
+			UpdatedAt:     "2026-01-01T00:00:00Z",
+			Receipt:       json.RawMessage(testReceiptJSON),
+		}); err != nil {
+			t.Fatalf("seed new-mode association: %v", err)
+		}
+
+		_, err := sender.Send(ctx, testSendRequest())
+		var conflict *AssociationConflictError
+		if !errors.As(err, &conflict) || conflict.Reason != "target_mismatch" {
+			t.Fatalf("existing-mode replay = %v, want target_mismatch", err)
+		}
+		if admits, _ := host.counts(); admits != 0 {
+			t.Fatalf("admits = %d; the replay must not reach the host", admits)
+		}
+	})
 }

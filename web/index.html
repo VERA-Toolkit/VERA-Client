@@ -108,9 +108,9 @@
 
   <section class="panel" aria-labelledby="create-heading">
     <h2 id="create-heading">New session</h2>
-    <p class="hint">A session is created through the Agent. The creation operation identity is stored before it is sent and is reused when you press the button again.</p>
-    <button id="create" type="button">Create session</button>
-    <p id="create-state" class="state" role="status" aria-live="polite">No session created from this page yet.</p>
+    <p class="hint">A new session starts as a local draft. The Agent is contacted only when you send the first input; the draft id is stored before it is listed and is reused when you press the button again.</p>
+    <button id="create" type="button">New session draft</button>
+    <p id="create-state" class="state" role="status" aria-live="polite">No draft created from this page yet.</p>
   </section>
 
   <section class="panel" aria-labelledby="list-heading">
@@ -133,7 +133,7 @@
     <form id="send-form" aria-labelledby="send-heading">
       <label for="text">Input text</label>
       <textarea id="text" name="text" rows="3" required maxlength="4000" aria-describedby="text-hint"></textarea>
-      <p id="text-hint" class="hint">The input is stored and sent at most once. An accepted receipt means the Agent acknowledged it; it is not a model answer.</p>
+      <p id="text-hint" class="hint">The input is stored and sent at most once. Sending the first input of a draft forms the Agent session. An accepted receipt means the Agent acknowledged it; it is not a model answer.</p>
       <button id="send" type="submit">Send input</button>
     </form>
     <p id="send-state" class="state" role="status" aria-live="polite"></p>
@@ -205,6 +205,18 @@ async function loadSession(id) {
   const { body } = await api("/api/sessions/" + encodeURIComponent(id));
   if (body.outcome === "found" && body.session) {
     const session = body.session;
+    // Selecting a draft id before the first input shows the draft; afterwards
+    // the same id resolves to the Agent session, and the page follows it.
+    if (session.session_id && session.session_id !== id) {
+      selected = session.session_id;
+      localStorage.setItem(KEYS.selected, selected);
+    }
+    if (session.draft) {
+      const refused = session.last_refusal ? " Last attempt was refused: " + session.last_refusal + "." : "";
+      byId("selected-state").textContent = "Draft " + session.title + " (" + session.session_id + ", created " + session.created_at + ") — send the first input to start this session." + refused;
+      renderInputs(body.local);
+      return;
+    }
     byId("selected-state").textContent = "Selected " + session.title + " (" + session.session_id + ", created " + session.created_at + ")";
     renderInputs(body.local);
   } else if (body.outcome === "gap") {
@@ -285,8 +297,11 @@ async function loadList() {
     const item = document.createElement("li");
     const button = document.createElement("button");
     button.type = "button";
+    const isDraft = session.draft === true;
     const local = session.local && Array.isArray(session.local.inputs) ? session.local.inputs.length + " known input(s)" : "not tracked locally";
-    button.textContent = session.title + " · " + session.session_id + " · " + local;
+    button.textContent = isDraft
+      ? "New session draft · " + session.title + " · " + session.session_id
+      : session.title + " · " + session.session_id + " · " + local;
     if (session.session_id === selected) button.setAttribute("aria-current", "true");
     button.addEventListener("click", () => selectSession(session.session_id));
     item.append(button);
@@ -309,20 +324,20 @@ async function createSession() {
     const { body } = await api("/api/sessions", { method: "POST", body: JSON.stringify({ operation_id: operationID }) });
     if (body.outcome === "created" || body.outcome === "replayed") {
       localStorage.removeItem(KEYS.pendingCreate);
-      const session = body.receipt && body.receipt.session ? body.receipt.session : null;
-      const title = session ? session.title + " (" + session.session_id + ")" : "an unnamed session";
-      byId("create-state").textContent = title + (body.outcome === "replayed" ? " already existed for" : " was created for") + " operation " + operationID + ".";
+      const draft = body.draft || null;
+      const name = draft ? (draft.title || "an untitled draft") + " (" + draft.draft_id + ")" : "a draft";
+      byId("create-state").textContent = name + (body.outcome === "replayed" ? " already existed" : " was created") + " locally for operation " + operationID + ". The Agent has not been contacted; send the first input to start the session.";
       await loadList();
-      if (session) await selectSession(session.session_id);
+      if (draft) await selectSession(draft.draft_id);
     } else if (body.outcome === "refused") {
       localStorage.removeItem(KEYS.pendingCreate);
-      byId("create-state").textContent = "Creation refused (" + refusalText(body.refusal) + "). Operation " + operationID + " is final and was not retried.";
+      byId("create-state").textContent = "Draft refused (" + refusalText(body.refusal) + "). Operation " + operationID + " is final.";
     } else if (body.outcome === "not-sent") {
-      byId("create-state").textContent = "Nothing was sent: " + (body.reason || "the local creation record could not be stored") + ". Operation " + operationID + " is kept; pressing Create session retries it.";
+      byId("create-state").textContent = "Nothing was stored: " + (body.reason || "the local draft could not be stored") + ". Operation " + operationID + " is kept; pressing the button retries it.";
     } else if (body.outcome === "unknown") {
-      byId("create-state").textContent = "Outcome unknown for operation " + operationID + " (" + (body.stage || "commit") + "). Press Create session again to reconcile the same identity; no second session will be created.";
+      byId("create-state").textContent = "Outcome unknown for operation " + operationID + " (" + (body.stage || "commit") + "). Press the button again to reconcile the same identity.";
     } else {
-      byId("create-state").textContent = "Creation returned " + (body.outcome || "an unreadable answer") + ". Operation " + operationID + " is kept.";
+      byId("create-state").textContent = "Draft creation returned " + (body.outcome || "an unreadable answer") + ". Operation " + operationID + " is kept.";
     }
   } catch (error) {
     byId("create-state").textContent = "Request failed before a state was read: " + error.message + ". Operation " + operationID + " is kept and reused on the next attempt.";
@@ -331,7 +346,9 @@ async function createSession() {
 function describeInput(body) {
   if (body.outcome === "accepted" || body.outcome === "replayed") {
     const digest = body.receipt && body.receipt.content ? body.receipt.content.digest : "";
-    return "Operation " + (body.receipt && body.receipt.operation ? body.receipt.operation.id : "") + ": " + body.outcome + ". The Agent acknowledged the input" + (digest ? " with " + digest : "") + "; this is a receipt, not a model answer.";
+    const target = body.receipt && body.receipt.target ? body.receipt.target : null;
+    const formed = target && target.mode === "new" && body.receipt.session ? " It formed the session " + body.receipt.session.session_id + "." : "";
+    return "Operation " + (body.receipt && body.receipt.operation ? body.receipt.operation.id : "") + ": " + body.outcome + ". The Agent acknowledged the input" + (digest ? " with " + digest : "") + "; this is a receipt, not a model answer." + formed;
   }
   if (body.outcome === "refused") return "Input refused: " + refusalText(body.refusal) + ".";
   if (body.outcome === "not-sent") return "Nothing was sent: " + (body.reason || "the local association could not be stored") + ".";
@@ -356,6 +373,15 @@ async function sendInput(event) {
   try {
     const { body } = await api("/api/sessions/" + encodeURIComponent(selected) + "/inputs", { method: "POST", body: JSON.stringify({ operation_id: pending.operation_id, content_text: pending.content_text }) });
     byId("send-state").textContent = describeInput(body);
+    if (body.outcome === "accepted" || body.outcome === "replayed") {
+      const formed = body.receipt && body.receipt.session ? body.receipt.session.session_id : "";
+      if (formed && formed !== selected) {
+        // The first input formed the Agent session; follow the same session
+        // under its real id so later inputs address it directly.
+        selected = formed;
+        localStorage.setItem(KEYS.selected, selected);
+      }
+    }
     if (body.outcome === "accepted" || body.outcome === "replayed" || body.outcome === "refused") {
       writePendingInput(null);
       if (body.outcome === "accepted" || body.outcome === "replayed") byId("text").value = "";
@@ -374,7 +400,7 @@ async function sendInput(event) {
   byId("health-check").addEventListener("click", loadHealth);
   byId("send-form").addEventListener("submit", sendInput);
   const pendingCreate = localStorage.getItem(KEYS.pendingCreate);
-  if (pendingCreate) byId("create-state").textContent = "Unresolved creation operation " + pendingCreate + " is retained. Press Create session to reconcile the same identity.";
+  if (pendingCreate) byId("create-state").textContent = "Pending draft operation " + pendingCreate + " is retained. Press New session draft to replay the same local id.";
   const pending = readPendingInput();
   if (pending) {
     byId("text").value = pending.content_text;

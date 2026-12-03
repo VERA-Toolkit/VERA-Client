@@ -4,6 +4,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -202,6 +203,69 @@ func TestSessionRoutesWire(t *testing.T) {
 			t.Fatalf("%s %s carried instance %q", c.method, c.path, c.instance)
 		}
 	}
+}
+
+// TestAdmitNewWire checks the first-input request shape: no session path, the
+// target mode new in the body, the fixed instance header, and the session id
+// read back from the receipt.
+func TestAdmitNewWire(t *testing.T) {
+	const receipt = `{"operation":{"version":"agent-session-input-v1","scope":"dev:local","kind":"session-input","id":"op-new"},` +
+		`"acceptance":{"fact":"accepted","stored_in":"agent-postgres","schema_version":4,"accepted_at":"2026-01-01T00:00:01Z"},` +
+		`"target":{"mode":"new"},` +
+		`"content":{"kind":"text","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","length":5},` +
+		`"session":{"session_id":"s-new","title":"Session 12345678","created_at":"2026-01-01T00:00:00Z"},` +
+		`"processing":{"state":"accepted-not-executed"}}`
+
+	var (
+		mu    sync.Mutex
+		calls []capture
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		calls = append(calls, capture{path: r.URL.Path, body: string(raw), instance: r.Header.Get(agentInstanceHeader)})
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"outcome":"accepted","receipt":` + receipt + `}`))
+	}))
+	defer srv.Close()
+
+	host, err := NewHostClient(srv.URL)
+	if err != nil {
+		t.Fatalf("NewHostClient: %v", err)
+	}
+
+	// Without a pinned instance the request is not sent at all.
+	if _, err := host.AdmitNew(context.Background(), AdmitNewRequest{OperationID: "op-new", PremiseBasis: "dev-basis", ContentText: "hello"}); !errors.Is(err, ErrAgentInstanceUnpinned) {
+		t.Fatalf("AdmitNew without an instance = %v, want ErrAgentInstanceUnpinned", err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("AdmitNew without an instance reached the Agent: %+v", calls)
+	}
+
+	host.PinAgentInstance(testAgentInstance)
+	got, err := host.AdmitNew(context.Background(), AdmitNewRequest{OperationID: "op-new", PremiseBasis: "dev-basis", ContentText: "hello"})
+	if err != nil || got.Kind != AdmitAccepted || got.SessionID != "s-new" || got.Replayed {
+		t.Fatalf("AdmitNew = %+v, %v", got, err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("AdmitNew calls = %+v", calls)
+	}
+	if calls[0].path != HostRouteFirstInput {
+		t.Fatalf("AdmitNew path = %q", calls[0].path)
+	}
+	wantBody := `{"contract_version":"agent-session-input-v1","operation_id":"op-new","target":{"mode":"new"},"premise_basis":"dev-basis","content_text":"hello"}`
+	if calls[0].body != wantBody {
+		t.Fatalf("AdmitNew body = %q, want %q", calls[0].body, wantBody)
+	}
+	if calls[0].instance != testAgentInstance {
+		t.Fatalf("AdmitNew instance header = %q", calls[0].instance)
+	}
+}
+
+type capture struct {
+	path     string
+	body     string
+	instance string
 }
 
 // TestSessionRoutesRejectUnsafeSessionID checks that a session id that is not a
