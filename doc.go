@@ -2,7 +2,9 @@
 
 // Package client provides the local client: a SQLite-backed key-value store
 // whose lifecycle is serialized by a host-exclusive lock file, a thin
-// store-before-send layer for session inputs, and the session-directory and
+// store-before-send layer for session inputs, the M1 turn/run seam (explicit
+// turn start, SSE event-stream consumption with seq ordering and resumption,
+// Stop, and bounded history reads), and the session-directory and
 // creation-journal extension used by the development-only local web host.
 //
 // The store keeps its database and WAL companions under the platform runtime

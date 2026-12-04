@@ -90,6 +90,20 @@
     border-color: var(--accent);
     box-shadow: inset 4px 0 0 var(--accent);
   }
+  .turn {
+    border-block-start: 1px solid var(--line);
+    margin-block-start: var(--space);
+    padding-block-start: var(--space);
+  }
+  .turn:first-child { border-block-start: 0; margin-block-start: 0; padding-block-start: 0; }
+  .meta {
+    color: var(--muted);
+    font: 0.8rem/1.4 ui-monospace, "Cascadia Mono", Consolas, monospace;
+    word-break: break-word;
+  }
+  .assistant { white-space: pre-wrap; }
+  .assistant.pending { color: var(--muted); font-style: italic; }
+  #run-controls { margin-block-start: var(--space); }
   code { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; }
 </style>
 </head>
@@ -133,30 +147,63 @@
     <form id="send-form" aria-labelledby="send-heading">
       <label for="text">Input text</label>
       <textarea id="text" name="text" rows="3" required maxlength="4000" aria-describedby="text-hint"></textarea>
-      <p id="text-hint" class="hint">The input is stored and sent at most once. Sending the first input of a draft forms the Agent session. An accepted receipt means the Agent acknowledged it; it is not a model answer.</p>
+      <p id="text-hint" class="hint">The input is stored and sent at most once. Sending the first input of a draft forms the Agent session. An accepted receipt means the Agent acknowledged it; it is not a model answer. After acceptance the client starts one explicit turn that references that accepted input operation.</p>
       <button id="send" type="submit">Send input</button>
     </form>
     <p id="send-state" class="state" role="status" aria-live="polite"></p>
     <h3>Known input operations</h3>
     <ul id="inputs" aria-label="Known input operations for the selected session"></ul>
   </section>
+
+  <section class="panel" aria-labelledby="conversation-heading">
+    <h2 id="conversation-heading">Conversation</h2>
+    <p class="hint">Assistant text is streamed from the run's event stream and can also be read back from durable history. Streaming text is never shown as a final answer; a run with no terminal event stays unfinished/unknown.</p>
+    <p id="conversation-state" class="state" role="status" aria-live="polite">No session selected.</p>
+    <div id="transcript" aria-label="Assistant turns of the selected session"></div>
+    <p id="turn-state" class="state" role="status" aria-live="polite"></p>
+    <div id="run-controls" hidden>
+      <button id="stop" type="button" class="secondary">Stop this run</button>
+      <p id="stop-state" class="state" role="status" aria-live="polite"></p>
+    </div>
+    <button id="retry-turn" type="button" class="secondary" hidden>Retry turn start</button>
+  </section>
 </main>
 <script>
-const KEYS = { selected: "vera.client.selected", pendingCreate: "vera.client.pendingCreate", pendingInput: "vera.client.pendingInput" };
+const KEYS = {
+  selected: "vera.client.selected",
+  pendingCreate: "vera.client.pendingCreate",
+  pendingInput: "vera.client.pendingInput",
+  pendingTurn: "vera.client.pendingTurn"
+};
 const byId = (id) => document.getElementById(id);
 let selected = localStorage.getItem(KEYS.selected) || "";
+
+// historyBySession holds the durable history page the Agent returned for a
+// session. It is only ever replaced by a fresh read, never merged with an
+// in-flight stream.
+const historyBySession = new Map();
+// runs holds the live view of one run: streamed text is display-only and never
+// becomes a durable fact here.
+const runs = new Map();
+// streams holds the one EventSource per open run. Switching sessions does not
+// close them and never sends a Stop.
+const streams = new Map();
 
 function newOperationId() {
   if (crypto.randomUUID) return crypto.randomUUID();
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
 }
-function readPendingInput() {
-  try { return JSON.parse(localStorage.getItem(KEYS.pendingInput) || "null"); } catch { return null; }
+function readJSON(key) {
+  try { return JSON.parse(localStorage.getItem(key) || "null"); } catch { return null; }
 }
-function writePendingInput(value) {
-  if (value) localStorage.setItem(KEYS.pendingInput, JSON.stringify(value));
-  else localStorage.removeItem(KEYS.pendingInput);
+function writeJSON(key, value) {
+  if (value) localStorage.setItem(key, JSON.stringify(value));
+  else localStorage.removeItem(key);
 }
+function readPendingInput() { return readJSON(KEYS.pendingInput); }
+function writePendingInput(value) { writeJSON(KEYS.pendingInput, value); }
+function readPendingTurn() { return readJSON(KEYS.pendingTurn); }
+function writePendingTurn(value) { writeJSON(KEYS.pendingTurn, value); }
 async function api(path, init) {
   // Relative URL: the browser sends the same-origin Origin automatically on
   // POST and the server checks it. Never forge an Origin header here.
@@ -215,6 +262,7 @@ async function loadSession(id) {
       const refused = session.last_refusal ? " Last attempt was refused: " + session.last_refusal + "." : "";
       byId("selected-state").textContent = "Draft " + session.title + " (" + session.session_id + ", created " + session.created_at + ") — send the first input to start this session." + refused;
       renderInputs(body.local);
+      await loadHistory(selected);
       return;
     }
     byId("selected-state").textContent = "Selected " + session.title + " (" + session.session_id + ", created " + session.created_at + ")";
@@ -229,6 +277,7 @@ async function loadSession(id) {
     byId("selected-state").textContent = "Session " + id + ": " + (body.outcome || "unknown outcome") + (body.detail ? " — " + body.detail : "");
     renderInputs(body.local);
   }
+  await loadHistory(selected);
 }
 function renderUnresolved(records, error) {
   const list = byId("unresolved");
@@ -312,6 +361,7 @@ async function selectSession(id) {
   selected = id;
   localStorage.setItem(KEYS.selected, id);
   await loadSession(id);
+  renderConversation();
 }
 async function createSession() {
   let operationID = localStorage.getItem(KEYS.pendingCreate);
@@ -355,6 +405,10 @@ function describeInput(body) {
   if (body.outcome === "unknown") return "Outcome unknown (" + (body.stage || "commit") + "). Press Send input again to reconcile the same operation, never a new one.";
   return "Input returned " + (body.outcome || "an unreadable answer") + ".";
 }
+function inputOperationID(body) {
+  if (body && body.receipt && body.receipt.operation) return body.receipt.operation.id || "";
+  return "";
+}
 async function sendInput(event) {
   event.preventDefault();
   if (!selected) { byId("send-state").textContent = "Select a session first."; return; }
@@ -388,10 +442,303 @@ async function sendInput(event) {
     }
     await loadSession(selected);
     await loadList();
+    if (body.outcome === "accepted" || body.outcome === "replayed") {
+      const acceptedInput = inputOperationID(body);
+      if (acceptedInput) await startTurn(selected, acceptedInput, null);
+    }
   } catch (error) {
     byId("send-state").textContent = "Request failed before a state was read: " + error.message + ". Operation " + pending.operation_id + " is kept and reused on the next attempt.";
   } finally {
     byId("send").disabled = false;
+  }
+}
+// startTurn starts the one explicit turn that references an accepted input
+// operation. A retry always reuses the stored operation id, so the Agent can
+// replay the same turn instead of creating a second one; the input is never
+// resent.
+async function startTurn(sessionID, acceptedInputOperationID, existingOperationID) {
+  const pending = readPendingTurn();
+  let operationID = existingOperationID || (pending && pending.input_operation_id === acceptedInputOperationID ? pending.operation_id : "");
+  if (!operationID) operationID = newOperationId();
+  writePendingTurn({ session_id: sessionID, operation_id: operationID, input_operation_id: acceptedInputOperationID });
+  byId("turn-state").textContent = "Starting turn with operation " + operationID + " for accepted input " + acceptedInputOperationID + "…";
+  byId("retry-turn").hidden = true;
+  try {
+    const { status, body } = await api("/api/sessions/" + encodeURIComponent(sessionID) + "/turns", {
+      method: "POST",
+      body: JSON.stringify({ operation_id: operationID, input_operation_id: acceptedInputOperationID })
+    });
+    if (body.outcome === "started" || body.outcome === "replayed") {
+      writePendingTurn(null);
+      const turn = body.turn || {};
+      const run = ensureRun(turn.run_id, sessionID, turn.turn_id);
+      run.state = turn.state || "turn-started";
+      byId("turn-state").textContent = "Turn " + turn.turn_id + " (" + body.outcome + ") references input " + turn.input_operation_id + " and run " + turn.run_id + ". Subscribing to the run's event stream…";
+      openRunStream(turn.run_id, sessionID, 0);
+      renderConversation();
+      return;
+    }
+    if (body.outcome === "refused") {
+      writePendingTurn(null);
+      byId("turn-state").textContent = "Turn start refused: " + refusalText(body.refusal) + ". The accepted input was not answered; nothing was resent.";
+      return;
+    }
+    byId("turn-state").textContent = "Turn start outcome unknown (" + (body.stage || "agent-unreachable") + ", status " + status + "). The accepted input operation is kept; retry the same turn operation id, never resend the input.";
+    byId("retry-turn").hidden = false;
+  } catch (error) {
+    byId("turn-state").textContent = "Turn start request failed before a state was read: " + error.message + ". Retry the same turn operation id; the input is not resent.";
+    byId("retry-turn").hidden = false;
+  }
+}
+function retryTurn() {
+  const pending = readPendingTurn();
+  if (!pending) { byId("retry-turn").hidden = true; return; }
+  startTurn(pending.session_id, pending.input_operation_id, pending.operation_id);
+}
+function ensureRun(runID, sessionID, turnID) {
+  if (!runID) return { runId: "", sessionId: sessionID, turnId: turnID, state: "unknown", text: "", terminal: true, truncated: 0 };
+  let run = runs.get(runID);
+  if (!run) {
+    run = { runId: runID, sessionId: sessionID, turnId: turnID, state: "streaming", text: "", terminal: false, truncated: 0, lastSeq: 0, stopOperationID: "" };
+    runs.set(runID, run);
+  }
+  if (turnID) run.turnId = turnID;
+  return run;
+}
+async function loadHistory(sessionID) {
+  if (!sessionID) { renderConversation(); return; }
+  try {
+    const { status, body } = await api("/api/sessions/" + encodeURIComponent(sessionID) + "/turns?limit=50");
+    if (body.outcome === "listed") {
+      historyBySession.set(sessionID, Array.isArray(body.turns) ? body.turns : []);
+      byId("conversation-state").textContent = "Durable history: " + historyBySession.get(sessionID).length + " turn(s)" + (body.has_more ? " (more available)" : "") + ".";
+    } else if (body.outcome === "refused") {
+      historyBySession.delete(sessionID);
+      byId("conversation-state").textContent = "History refused: " + refusalText(body.refusal) + ".";
+    } else if (body.outcome === "gap") {
+      historyBySession.set(sessionID, []);
+      byId("conversation-state").textContent = "History gap: " + (body.gap ? body.gap.reason + "/" + body.gap.scope : "unknown") + ". Nothing was generated.";
+    } else {
+      historyBySession.delete(sessionID);
+      byId("conversation-state").textContent = "History read failed (" + status + "): " + (body.outcome || "unreadable answer") + ".";
+    }
+  } catch (error) {
+    historyBySession.delete(sessionID);
+    byId("conversation-state").textContent = "History request failed: " + error.message;
+  }
+  renderConversation();
+  resumeLatestActiveTurn(sessionID);
+}
+function activeRunFor(sessionID) {
+  let latest = null;
+  for (const run of runs.values()) {
+    if (run.sessionId === sessionID && !run.terminal) latest = run;
+  }
+  return latest;
+}
+function renderConversation() {
+  const transcript = byId("transcript");
+  transcript.replaceChildren();
+  if (!selected) {
+    byId("conversation-state").textContent = "No session selected.";
+    byId("run-controls").hidden = true;
+    return;
+  }
+  const turns = historyBySession.get(selected) || [];
+  const seenRuns = new Set();
+  for (const record of turns) {
+    const turn = record.turn || {};
+    seenRuns.add(turn.run_id);
+    const live = runs.get(turn.run_id);
+    let text = "";
+    let streaming = false;
+    for (const message of record.messages || []) {
+      if (message.state === "completed") text += (text ? "\n" : "") + (message.text || "");
+      else if (message.text) text += (text ? "\n" : "") + message.text;
+      if (message.state !== "completed") streaming = true;
+    }
+    if (!text && live) { text = live.text; streaming = !live.terminal; }
+    if (!text && !live && turn.state && !isTerminalState(turn.state)) { streaming = true; }
+    transcript.append(renderTurn(turn, text, streaming));
+  }
+  for (const run of runs.values()) {
+    if (run.sessionId !== selected || seenRuns.has(run.runId)) continue;
+    const turn = { turn_id: run.turnId || "(pending)", run_id: run.runId, session_id: run.sessionId, input_operation_id: "", state: run.state };
+    transcript.append(renderTurn(turn, run.text, !run.terminal));
+  }
+  if (turns.length === 0 && !runsForSelected().length) {
+    const empty = document.createElement("p");
+    empty.className = "state";
+    empty.textContent = "No turns yet. Send an input to start one.";
+    transcript.append(empty);
+  }
+  const active = activeRunFor(selected);
+  const controls = byId("run-controls");
+  if (!active) {
+    controls.hidden = true;
+  } else {
+    controls.hidden = false;
+    const stop = byId("stop");
+    stop.disabled = active.state === "stopping";
+    if (!byId("stop-state").textContent) byId("stop-state").textContent = "Run " + active.runId + " is " + active.state + ".";
+  }
+  const pending = readPendingTurn();
+  byId("retry-turn").hidden = !(pending && pending.session_id === selected);
+}
+function runsForSelected() {
+  const out = [];
+  for (const run of runs.values()) if (run.sessionId === selected) out.push(run);
+  return out;
+}
+function isTerminalState(state) {
+  return state === "completed" || state === "stopped" || state === "failed" || state === "unknown";
+}
+function renderTurn(turn, text, streaming) {
+  const article = document.createElement("article");
+  article.className = "turn";
+  const meta = document.createElement("p");
+  meta.className = "meta";
+  meta.textContent = "turn " + (turn.turn_id || "?") + " · run " + (turn.run_id || "?") + " · input " + (turn.input_operation_id || "?") + " · " + (turn.state || "unknown");
+  article.append(meta);
+  if (text || streaming) {
+    const body = document.createElement("div");
+    body.className = "assistant" + (streaming ? " pending" : "");
+    body.textContent = text || "waiting for assistant text…";
+    article.append(body);
+  }
+  return article;
+}
+function openRunStream(runID, sessionID, afterSeq) {
+  if (!runID || streams.has(runID)) return;
+  const run = ensureRun(runID, sessionID, "");
+  const suffix = afterSeq > 0 ? "?after_seq=" + encodeURIComponent(String(afterSeq)) : "";
+  const es = new EventSource("/api/runs/" + encodeURIComponent(runID) + "/events" + suffix);
+  streams.set(runID, es);
+  const names = ["turn.started", "message.started", "message.delta", "message.completed", "turn.stopping", "turn.completed", "turn.stopped", "turn.failed", "turn.unknown"];
+  for (const name of names) {
+    es.addEventListener(name, (event) => handleRunEvent(runID, name, event));
+  }
+  es.onopen = () => {
+    if (selected === run.sessionId) byId("conversation-state").textContent = "Event stream connected for run " + runID + " (resuming after seq " + run.lastSeq + ").";
+  };
+  es.onerror = () => handleStreamError(runID);
+}
+function handleRunEvent(runID, name, event) {
+  const run = runs.get(runID);
+  if (!run) return;
+  let envelope = {};
+  try { envelope = JSON.parse(event.data || "{}"); } catch { envelope = {}; }
+  if (envelope.seq) run.lastSeq = envelope.seq;
+  const payload = envelope.payload || {};
+  if (name === "turn.started") {
+    run.turnId = envelope.turn_id || run.turnId;
+    run.state = "turn-started";
+  } else if (name === "message.started") {
+    run.state = "streaming";
+  } else if (name === "message.delta") {
+    run.state = "streaming";
+    const text = typeof payload.text === "string" ? payload.text : (typeof payload.delta === "string" ? payload.delta : "");
+    run.text += text;
+  } else if (name === "message.completed") {
+    run.state = "streaming";
+  } else if (name === "turn.stopping") {
+    run.state = "stopping";
+    if (selected === run.sessionId) byId("stop-state").textContent = "Stop accepted; waiting for the Agent to confirm the run actually stopped.";
+  } else if (name === "turn.completed" || name === "turn.stopped" || name === "turn.failed" || name === "turn.unknown") {
+    run.state = name.replace("turn.", "");
+    run.terminal = true;
+    closeStream(runID);
+    if (selected === run.sessionId) {
+      if (run.state === "completed") byId("stop-state").textContent = "";
+      byId("conversation-state").textContent = "Run " + runID + " ended as " + run.state + "; reading durable history.";
+    }
+    loadHistory(run.sessionId);
+    loadList();
+  }
+  renderConversation();
+}
+function handleStreamError(runID) {
+  const run = runs.get(runID);
+  if (!run || run.terminal) { closeStream(runID); return; }
+  run.truncated += 1;
+  if (selected === run.sessionId) {
+    byId("conversation-state").textContent = run.truncated === 1
+      ? "Event stream interrupted for run " + runID + "; reconnecting with Last-Event-ID…"
+      : "Event stream for run " + runID + " could not be resumed. The run is unfinished/unknown, not completed. Showing the durable history snapshot; nothing was re-run.";
+  }
+  if (run.truncated < 2) return;
+  run.state = "unknown";
+  run.terminal = true;
+  closeStream(runID);
+  loadHistory(run.sessionId);
+  renderConversation();
+}
+function closeStream(runID) {
+  const es = streams.get(runID);
+  if (es) { es.close(); streams.delete(runID); }
+}
+function resumeLatestActiveTurn(sessionID) {
+  const turns = historyBySession.get(sessionID) || [];
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    const turn = turns[i].turn || {};
+    if (turn.run_id && turn.state && !isTerminalState(turn.state)) {
+      const run = ensureRun(turn.run_id, sessionID, turn.turn_id);
+      run.state = turn.state;
+      openRunStream(turn.run_id, sessionID, 0);
+      return;
+    }
+  }
+}
+async function stopRun() {
+  const run = activeRunFor(selected);
+  if (!run) { byId("stop-state").textContent = "No active run to stop."; return; }
+  const operationID = run.stopOperationID || newOperationId();
+  run.stopOperationID = operationID;
+  byId("stop").disabled = true;
+  byId("stop-state").textContent = "Sending Stop operation " + operationID + " for run " + run.runId + "…";
+  try {
+    const { status, body } = await api("/api/runs/" + encodeURIComponent(run.runId) + "/stop", {
+      method: "POST",
+      body: JSON.stringify({ operation_id: operationID })
+    });
+    if (body.outcome === "stop-requested") {
+      run.state = "stopping";
+      byId("stop-state").textContent = "Stop requested (202). The Agent accepted the request but has NOT confirmed the run stopped; a later turn.stopped is the proof.";
+      byId("stop").disabled = true;
+      return;
+    }
+    if (body.outcome === "stopped") {
+      run.state = "stopped";
+      run.terminal = true;
+      closeStream(run.runId);
+      byId("stop-state").textContent = "Stopped (200). The run's terminal state is stopped.";
+      await loadHistory(run.sessionId);
+      return;
+    }
+    if (body.outcome === "already-finished") {
+      byId("stop-state").textContent = "Already finished (200). The run was terminal before this Stop; its history was not rewritten.";
+      await loadHistory(run.sessionId);
+      return;
+    }
+    if (body.outcome === "stop-unknown") {
+      byId("stop-state").textContent = "Stop outcome unknown (202). The run may still be running; this is not shown as stopped.";
+      byId("stop").disabled = false;
+      return;
+    }
+    if (body.outcome === "gap") {
+      byId("stop-state").textContent = "Stop returned a gap: the run is not visible to the Agent. It is not shown as stopped.";
+      return;
+    }
+    if (body.outcome === "refused") {
+      byId("stop-state").textContent = "Stop refused: " + refusalText(body.refusal) + ".";
+      byId("stop").disabled = false;
+      return;
+    }
+    byId("stop-state").textContent = "Stop outcome unknown (" + (body.stage || "agent-unreachable") + ", status " + status + "); retry the same operation id.";
+    byId("stop").disabled = false;
+  } catch (error) {
+    byId("stop-state").textContent = "Stop request failed before a state was read: " + error.message + ". Retry the same operation id.";
+    byId("stop").disabled = false;
   }
 }
 (async function init() {
@@ -399,6 +746,8 @@ async function sendInput(event) {
   byId("refresh").addEventListener("click", loadList);
   byId("health-check").addEventListener("click", loadHealth);
   byId("send-form").addEventListener("submit", sendInput);
+  byId("stop").addEventListener("click", stopRun);
+  byId("retry-turn").addEventListener("click", retryTurn);
   const pendingCreate = localStorage.getItem(KEYS.pendingCreate);
   if (pendingCreate) byId("create-state").textContent = "Pending draft operation " + pendingCreate + " is retained. Press New session draft to replay the same local id.";
   const pending = readPendingInput();
@@ -409,6 +758,7 @@ async function sendInput(event) {
   await loadHealth();
   await loadList();
   if (selected) await loadSession(selected);
+  renderConversation();
 })();
 </script>
 </body>

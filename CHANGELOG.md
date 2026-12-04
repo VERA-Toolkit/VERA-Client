@@ -50,3 +50,23 @@
   page is unavailable instead of hiding them behind a 502, and an unreadable
   draft index is reported separately as `drafts_error`. Draft ids are validated
   as one path segment.
+- Added the M1 turn/run seam to the library: explicit turn start that references
+  an accepted `input_operation_id` (idempotent, no content resend), per-run SSE
+  consumption with seq ordering/deduplication, terminal handling and a truncated
+  (unknown) result for an EOF without a terminal event, `Last-Event-ID`/
+  `after_seq` resume with a classified `resume_unavailable` answer, idempotent
+  Stop with stop-requested/stopped/already-finished/stop-unknown kept apart, and
+  bounded run/history reads. No new dependency, no model/tool/Router code and no
+  WS/WSS.
+- Added the same five M1 routes to the local host (`POST/GET
+  /api/sessions/{id}/turns`, `GET /api/runs/{id}/events`, `POST
+  /api/runs/{id}/stop`, `GET /api/runs/{id}`) as same-origin forwards, with a
+  transparent SSE proxy that never synthesizes a terminal event and clears the
+  server write deadline only for that long-lived stream. A page turn start is a
+  separate call from input acceptance; session switches, history reads and page
+  closure never send a Stop.
+- Extended the one embedded page with a per-session transcript: streamed
+  assistant text, a Stop control with the four outcomes, durable-history
+  fallback with an explicit unfinished/unknown state when the stream cannot be
+  resumed, and a retry for an unknown turn start that reuses the same turn
+  operation id.

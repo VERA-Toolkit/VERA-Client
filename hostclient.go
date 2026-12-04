@@ -251,6 +251,11 @@ type HostClient struct {
 	base *url.URL
 	http *http.Client
 
+	// streamHTTP serves the long-lived run event stream. It has no total
+	// request timeout: the stream lasts as long as the run does, and the
+	// caller's context is the only cancellation.
+	streamHTTP *http.Client
+
 	mu         sync.RWMutex
 	instanceID string
 }
@@ -280,8 +285,9 @@ func NewHostClient(baseURL string) (*HostClient, error) {
 		return nil, fmt.Errorf("client sender: host URL must not carry a path, query or fragment")
 	}
 	return &HostClient{
-		base: u,
-		http: &http.Client{Timeout: hostRequestTimeout},
+		base:       u,
+		http:       &http.Client{Timeout: hostRequestTimeout},
+		streamHTTP: &http.Client{},
 	}, nil
 }
 
