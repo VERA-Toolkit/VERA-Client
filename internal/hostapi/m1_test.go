@@ -783,4 +783,11 @@ func TestM1PageHasConversationAndStop(t *testing.T) {
 			t.Fatalf("page does not contain %q", needle)
 		}
 	}
+	// The page must state the counter boundary the implementation has (#254):
+	// reads are zero-call, while an explicit turn runs the Agent's development
+	// fake model and may move its counter. The old blanket "must stay 0" claim
+	// contradicted that.
+	if !strings.Contains(page, "fake model") || strings.Contains(page, "must stay 0") {
+		t.Fatalf("page counter wording does not match the implemented behavior")
+	}
 }

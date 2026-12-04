@@ -820,7 +820,8 @@ func (h *handler) sendInput(w http.ResponseWriter, r *http.Request) {
 	defer h.mu.Unlock()
 
 	// A draft id names a local new session: its first input forms the Agent
-	// session. A bound draft resolves to its Agent session id.
+	// session. A bound draft resolves to its Agent session id, except that a
+	// retry of the identity that formed it replays that original operation.
 	draft, found, draftErr := h.drafts.LoadDraft(sessionID)
 	if draftErr != nil {
 		writeNotSent(w, "association_unreadable")
@@ -829,6 +830,10 @@ func (h *handler) sendInput(w http.ResponseWriter, r *http.Request) {
 	if found {
 		if !draft.Bound() {
 			h.sendFirstInput(w, r, draft, operationID, premiseBasis, req.ContentText)
+			return
+		}
+		if draft.FirstInputOperationID != "" && draft.FirstInputOperationID == operationID {
+			h.replayBoundFirstInput(w, r, draft, operationID, premiseBasis, req.ContentText)
 			return
 		}
 		sessionID = draft.BoundSessionID()
@@ -880,6 +885,62 @@ func (h *handler) sendFirstInput(w http.ResponseWriter, r *http.Request, draft c
 	h.writeInputResult(w, assoc, operationID, "", func(sessionID string) error {
 		return h.drafts.BindDraft(draft.DraftID, sessionID)
 	})
+}
+
+// replayBoundFirstInput answers a retry of the operation identity that formed a
+// draft. That identity was created for the new-session mode, so re-targeting it
+// at the session it formed would look like a different request and be refused as
+// target_mismatch. Instead it replays the stored receipt (or reconciles the
+// original identity). It never issues a second Agent first-input request and
+// never changes the immutable binding.
+func (h *handler) replayBoundFirstInput(w http.ResponseWriter, r *http.Request, draft client.Draft, operationID, premiseBasis, contentText string) {
+	if !h.ensureAgentInstance(r.Context()) {
+		writeRefused(w, http.StatusBadGateway, "unavailable", "agent_instance_not_pinned")
+		return
+	}
+	assoc, found, err := h.sender.Association(operationID)
+	if err != nil {
+		writeNotSent(w, "association_unreadable")
+		return
+	}
+	if found {
+		// The stored association must be the original new-session request that
+		// formed this exact session.
+		if assoc.Mode != "new" || (assoc.SessionID != "" && assoc.SessionID != draft.BoundSessionID()) {
+			writeRefused(w, http.StatusConflict, "conflict", "target_mismatch")
+			return
+		}
+		if assoc.State == client.StatePending {
+			// A merely pending first input contradicts the durable binding: fail
+			// closed instead of risking a second new-session request.
+			writeUnknown(w, http.StatusAccepted, "commit", newOperation("session-input", operationID))
+			return
+		}
+		// The Sender replays an accepted record, returns a failed one unchanged
+		// and reconciles a sent/unknown one; with a matching digest it never
+		// sends. A changed content/premise is still the contract's 409.
+		h.sendFirstInput(w, r, draft, operationID, premiseBasis, contentText)
+		return
+	}
+	// The local association is gone but the binding is not. Reconcile by the
+	// original identity only: a found lookup replays the original receipt, and
+	// no admission is ever sent for a bound draft's first input.
+	result, lookupErr := h.host.Lookup(r.Context(), operationID)
+	if lookupErr != nil {
+		writeTechnicalUnknown(w, http.StatusBadGateway, "agent-unreachable")
+		return
+	}
+	switch result.Kind {
+	case client.LookupFound:
+		_, _ = h.journal.NoteInput(draft.BoundSessionID(), operationID, client.StateAccepted, "")
+		writeJSON(w, http.StatusOK, inputResponse{Outcome: "replayed", Receipt: result.Receipt})
+	case client.LookupGap:
+		writeUnknown(w, http.StatusAccepted, "commit", newOperation("session-input", operationID))
+	case client.LookupRefused:
+		h.writeLookupRefusal(w, result.Refusal)
+	default:
+		writeTechnicalUnknown(w, http.StatusBadGateway, "agent-unreachable")
+	}
 }
 
 // sendExistingInput sends one input to an existing Agent session.

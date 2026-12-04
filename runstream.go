@@ -18,22 +18,33 @@ import (
 
 // The run event stream is the Client's reader for the Agent's per-run SSE
 // stream (GET /runs/{run_id}/events). It owns the parts of the M1 contract that
-// must not be left to a display: frames are ordered by a positive, strictly
-// increasing per-run seq, a duplicate or stale frame is dropped, a seq jump is a
-// gap the caller must resynchronise, a terminal event is the only end of a run,
-// and an EOF without a terminal event is a truncated (unknown) run. It never
-// synthesizes a terminal event and never re-runs a model or a tool.
+// must not be left to a display: every event must name this run and carry the
+// contract event identity (event_id equal to run_id:seq, with a matching frame
+// id), frames are ordered by a positive, strictly increasing per-run seq, a
+// duplicate or stale frame is dropped, a seq jump is a gap the caller must
+// resynchronise, frame data is bounded while it is read, a terminal event is the
+// only end of a run, and an EOF without a terminal event is a truncated
+// (unknown) run. It never synthesizes an event identity or a terminal event and
+// never re-runs a model or a tool.
 
 // maxSSELineBytes bounds one SSE line. Event data of this batch is small; a
 // larger line is a protocol failure, not something to buffer without bound.
 const maxSSELineBytes = 256 << 10
 
-// maxSSEDataBytes bounds the joined data of one frame.
+// maxSSEDataBytes bounds the data of one frame. The bound is enforced while the
+// data lines are appended, before they are joined, so a peer that keeps sending
+// "data:" lines without ever dispatching a frame cannot grow a frame past it.
 const maxSSEDataBytes = 512 << 10
 
+// maxSSEDataLines bounds the number of data lines in one frame. The byte bound
+// alone still lets very many empty data lines grow the line slice, so a frame
+// also has a bounded line count.
+const maxSSEDataLines = 8 << 10
+
 // ErrStreamProtocol means the Agent's event stream violated the M1 event
-// contract (unreadable frame, unknown type, wrong run, non-increasing frame or
-// an over-long line). A consumer must treat it as unknown, never as completed.
+// contract (unreadable frame, unknown type, wrong run, a missing or mismatched
+// event identity, a non-increasing frame, an over-long line or frame data
+// above its bound). A consumer must treat it as unknown, never as completed.
 var ErrStreamProtocol = errors.New("client stream: protocol error")
 
 // StreamItemKind is one item read from an open run stream.
@@ -223,8 +234,21 @@ func (s *RunStream) Next() (StreamItem, error) {
 		if event.Seq <= 0 {
 			return StreamItem{}, fmt.Errorf("%w: event seq %d is not positive", ErrStreamProtocol, event.Seq)
 		}
-		if event.RunID != "" && event.RunID != s.runID {
+		if event.RunID == "" {
+			return StreamItem{}, fmt.Errorf("%w: event carries no run id, expected %q", ErrStreamProtocol, s.runID)
+		}
+		if event.RunID != s.runID {
 			return StreamItem{}, fmt.Errorf("%w: event names run %q, expected %q", ErrStreamProtocol, event.RunID, s.runID)
+		}
+		// The contract fixes event_id to run_id + ":" + seq. It is neither
+		// optional nor synthesized here: a missing or different identity is a
+		// protocol failure, so a consumer can trust it as a stable key.
+		wantEventID := s.runID + ":" + strconv.FormatInt(event.Seq, 10)
+		if event.EventID == "" {
+			return StreamItem{}, fmt.Errorf("%w: event carries no event id, expected %q", ErrStreamProtocol, wantEventID)
+		}
+		if event.EventID != wantEventID {
+			return StreamItem{}, fmt.Errorf("%w: event id %q does not match %q", ErrStreamProtocol, event.EventID, wantEventID)
 		}
 		if !event.Type.Valid() {
 			return StreamItem{}, fmt.Errorf("%w: unknown event type %q", ErrStreamProtocol, event.Type)
@@ -232,8 +256,11 @@ func (s *RunStream) Next() (StreamItem, error) {
 		if frame.Event != "" && frame.Event != "message" && frame.Event != string(event.Type) {
 			return StreamItem{}, fmt.Errorf("%w: frame event name %q does not match the envelope type %q", ErrStreamProtocol, frame.Event, event.Type)
 		}
-		if event.EventID == "" {
-			event.EventID = s.runID + ":" + strconv.FormatInt(event.Seq, 10)
+		// The frame id is the bare seq (a run_id:seq form is accepted as the
+		// same compatibility fallback as Last-Event-ID). When present it must
+		// point at this event, so the two identity channels cannot disagree.
+		if frame.ID != "" && !frameIDMatchesSeq(frame.ID, s.runID, event.Seq) {
+			return StreamItem{}, fmt.Errorf("%w: frame id %q does not match seq %d", ErrStreamProtocol, frame.ID, event.Seq)
 		}
 		if event.Seq <= s.lastSeq {
 			// A duplicate or an over-replayed stale event is dropped, never
@@ -340,6 +367,16 @@ func parseLastEventID(value string) (int64, bool) {
 	return n, true
 }
 
+// frameIDMatchesSeq reports whether an SSE frame id names a seq. The contract
+// uses the bare seq; the run_id:seq form is accepted as the same compatibility
+// fallback as Last-Event-ID so an older Agent is not rejected for the spelling.
+func frameIDMatchesSeq(id, runID string, seq int64) bool {
+	if id == strconv.FormatInt(seq, 10) {
+		return true
+	}
+	return id == runID+":"+strconv.FormatInt(seq, 10)
+}
+
 // sseFrame is one dispatched server-sent-events frame.
 type sseFrame struct {
 	ID    string
@@ -363,6 +400,7 @@ func newSSEReader(r io.Reader) *sseReader {
 func (r *sseReader) next() (sseFrame, error) {
 	var frame sseFrame
 	var data []string
+	var dataBytes int
 	var idSet, eventSet bool
 	for {
 		line, err := r.readLine()
@@ -374,9 +412,6 @@ func (r *sseReader) next() (sseFrame, error) {
 				continue
 			}
 			frame.Data = strings.Join(data, "\n")
-			if len(frame.Data) > maxSSEDataBytes {
-				return sseFrame{}, fmt.Errorf("%w: event data exceeds %d bytes", ErrStreamProtocol, maxSSEDataBytes)
-			}
 			return frame, nil
 		}
 		if strings.HasPrefix(line, ":") {
@@ -393,6 +428,21 @@ func (r *sseReader) next() (sseFrame, error) {
 		case "event":
 			frame.Event, eventSet = value, true
 		case "data":
+			// Account for the line before it is kept: the joined data adds one
+			// newline per line after the first, so both bounds are checked
+			// against the prospective frame, not against a frame that was
+			// already buffered.
+			if len(data) >= maxSSEDataLines {
+				return sseFrame{}, fmt.Errorf("%w: event data exceeds %d lines", ErrStreamProtocol, maxSSEDataLines)
+			}
+			next := dataBytes + len(value)
+			if len(data) > 0 {
+				next++
+			}
+			if next > maxSSEDataBytes {
+				return sseFrame{}, fmt.Errorf("%w: event data exceeds %d bytes", ErrStreamProtocol, maxSSEDataBytes)
+			}
+			dataBytes = next
 			data = append(data, value)
 		default:
 			// retry and extension fields are ignored; they never change the
