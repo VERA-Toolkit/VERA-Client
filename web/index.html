@@ -115,7 +115,7 @@
 <main>
   <section class="panel" aria-labelledby="health-heading">
     <h2 id="health-heading">Host health</h2>
-    <p class="hint">Read-only status of this local host and the Agent development host. Model and tool call counters must stay 0 in this batch.</p>
+    <p class="hint">Read-only status of this local host and the Agent development host. Health, history and stream reads add zero model/tool calls. The counters are the Agent's own totals: a turn in this batch explicitly runs the Agent's development fake model, so its model counter may grow, while no real provider or tool is called.</p>
     <button id="health-check" class="secondary" type="button">Check health</button>
     <p id="health-state" class="state" role="status" aria-live="polite">Health not checked yet.</p>
   </section>

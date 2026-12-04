@@ -208,7 +208,10 @@ by `outcome`), not a private transport:
   `association_unreadable`), `202 unknown` with `stage:"commit"`, `503 unknown`
   with `stage:"storage"`, or `502 unknown/agent-unreachable` after a transport
   failure. A first input that is accepted binds the draft to the receipt's
-  `session.session_id`.
+  `session.session_id`. A retry of the bound draft's own first-input operation
+  identity replays that original receipt (or reconciles it by the original
+  identity if the local association is gone); it is never re-targeted at the
+  formed session, so it is neither a `target_mismatch` nor a second Agent input.
   A **definite refusal** from the Agent (`400`/`403`/`422`, including a refusal
   it classes `conflict`) releases the draft's first-input identity and records
   `last_refusal`, so a corrected retry may use a new `operation_id`. A locally
@@ -310,6 +313,12 @@ unbound and unknown. An unreachable Agent never binds anything. The draft and
 the index are two writes, so a failed record write removes its index entry
 best-effort; an index entry whose record is missing is dropped on read.
 
+Once the binding is durable, a retry of the draft's original first-input
+identity replays that identity's stored receipt (or reconciles it by lookup when
+the local association is gone). It is never re-targeted at the formed session,
+so a page that lost the answer can retry the same request and get the original
+receipt back without a second Agent request.
+
 A definite refusal stores `failed`, releases the draft's first-input identity
 (recording `last_refusal`) and sends nothing new, so a corrected retry may use a
 fresh identity; a `sent`/`unknown` outcome keeps the identity pinned and the next
@@ -385,10 +394,18 @@ Agent's refusal is returned unchanged (no draft is invented as a session).
 `turn.unknown`; only the last four are terminal. seq starts at 1 per run and
 never moves backwards.
 
+- **Identity is mandatory.** `run_id` must be present and name this run,
+  `event_id` must be present and equal `run_id + ":" + seq`, and a frame `id`
+  must name the same seq. The client synthesizes no identity: a missing or
+  mismatched field is a protocol failure, and the run is kept unknown.
 - **Ordering and deduplication.** A frame whose seq is not greater than the last
   delivered seq is dropped, never shown twice. A seq jump is a gap: the host
   closes the stream (the browser reconnects with `Last-Event-ID`) instead of
   displaying a later event as contiguous.
+- **Bounded frame data.** One line is capped at 256 KiB, and one frame's data
+  is capped at 512 KiB and 8192 data lines while the lines are appended, before
+  they are joined. A peer that keeps sending `data:` lines without dispatching
+  a frame is cut off at the bound instead of growing the buffer without limit.
 - **Resume.** A reconnect may carry the EventSource `Last-Event-ID` header or an
   explicit `?after_seq=N`; the host forwards one consistent resume point in both
   the header and the query. A resume point outside the Agent's bounded replay
@@ -500,7 +517,9 @@ so no unbounded value reaches the store key or the record.
    nothing is sent either.
 3. Exactly one admission request follows: `POST /sessions/{id}/inputs` for an
    existing session, or `POST /sessions/inputs` with `target.mode="new"` for a
-   first input that forms the session.
+   first input that forms the session. A same-origin loopback redirect may add
+   a hop, but a redirect that would change scheme, host or port is refused
+   before it is sent; see the redirect rule under Boundaries.
 4. The result is stored: `accepted` with the receipt, `failed` with the domain
    refusal, or `unknown`.
 
@@ -589,8 +608,15 @@ accepted.
 - Only plain HTTP on `127.0.0.1` is accepted; credentials, TLS, paths and
   queries in the base URL are refused. The development host has no
   authentication or isolation, so the client adds none.
+- Both HTTP clients follow a redirect only within the fixed loopback origin:
+  same scheme, host and port as the configured Agent. A redirect anywhere else
+  is not followed at all, so the request body and every header — including
+  `X-VERA-Agent-Instance` — stay on the configured origin, and the unfollowed
+  3xx is classified like any other answer. The hop count is bounded even inside
+  one origin.
 - No retry loop, no connection pool and no generic SDK are built. One call makes
-  at most one admission request. Requests are bounded by a timeout.
+  at most one admission request and follows at most the same-origin loopback
+  redirects described above. Requests are bounded by a timeout.
 - The contract version and operation kind the client sends mirror the upstream
   module's own placeholders; they are not a frozen wire encoding. The stored
   association does not keep either value, so if upstream renames or renumbers

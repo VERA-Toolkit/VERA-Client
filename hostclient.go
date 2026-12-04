@@ -57,6 +57,11 @@ const (
 	// healthRequestTimeout bounds the startup handshake and one health probe.
 	// A slow Agent must not make the local page wait like a business request.
 	healthRequestTimeout = 3 * time.Second
+
+	// maxHostRedirects bounds one redirect chain. It mirrors the standard
+	// library's default limit, but only within the fixed loopback origin: a hop
+	// that would leave it is never followed at all.
+	maxHostRedirects = 10
 )
 
 // maxResponseBytes bounds one response body read.
@@ -243,10 +248,15 @@ type LookupResult struct {
 // handshake. It adds no connection pool, no retry framework and no credentials.
 //
 // It uses the standard library's default transport and adds no retry loop of
-// its own, so one call issues at most one HTTP request that this package
-// controls. An admission POST carries a body and is not replayable by the
-// transport; a GET lookup may be retried by the transport only when a reused
-// idle connection breaks, which cannot duplicate a write.
+// its own. Both of its HTTP clients install the same redirect policy: a 3xx is
+// followed only within the fixed loopback origin (same scheme, host and port),
+// and a redirect that would leave it is not followed at all, so the request
+// body and every header — including X-VERA-Agent-Instance — stay on the
+// configured origin. A refused redirect is handed back as the ordinary 3xx
+// answer and classified like any other answer. One call therefore issues at
+// most one request per followed loopback hop; a GET lookup may be retried by
+// the transport only when a reused idle connection breaks, which cannot
+// duplicate a write.
 type HostClient struct {
 	base *url.URL
 	http *http.Client
@@ -284,11 +294,43 @@ func NewHostClient(baseURL string) (*HostClient, error) {
 	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
 		return nil, fmt.Errorf("client sender: host URL must not carry a path, query or fragment")
 	}
-	return &HostClient{
-		base:       u,
-		http:       &http.Client{Timeout: hostRequestTimeout},
-		streamHTTP: &http.Client{},
-	}, nil
+	c := &HostClient{base: u}
+	// The redirect policy closes over c so it can compare every hop with the
+	// base URL it was constructed for; neither client is ever used before this
+	// point.
+	c.http = &http.Client{Timeout: hostRequestTimeout, CheckRedirect: c.redirectAllowed}
+	c.streamHTTP = &http.Client{CheckRedirect: c.redirectAllowed}
+	return c, nil
+}
+
+// redirectAllowed is the CheckRedirect policy shared by both HTTP clients. A
+// redirect is followed only when it stays on the exact fixed loopback origin:
+// the same scheme, loopback host and port the client was constructed for. A
+// redirect anywhere else is not followed — leaving the request, its body and
+// its headers, including the instance header, on the configured host — and the
+// 3xx answer is classified by the caller like any other answer. The hop count
+// stays bounded even inside one origin.
+func (c *HostClient) redirectAllowed(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxHostRedirects {
+		return fmt.Errorf("client sender: stopped after %d redirects", maxHostRedirects)
+	}
+	if !sameLoopbackOrigin(c.base, req.URL) {
+		return http.ErrUseLastResponse
+	}
+	return nil
+}
+
+// sameLoopbackOrigin reports whether target is the same scheme, loopback host
+// and port as the validated base. A redirect that changes any of the three would
+// send the request, its body or its headers to a different origin, so it is
+// never followed.
+func sameLoopbackOrigin(base, target *url.URL) bool {
+	if base == nil || target == nil || target.User != nil {
+		return false
+	}
+	return target.Scheme == base.Scheme &&
+		target.Hostname() == base.Hostname() &&
+		target.Port() == base.Port()
 }
 
 // Admit posts one session input and classifies the answer. A non-nil error
@@ -405,7 +447,9 @@ func (c *HostClient) endpoint(route string, query url.Values) *url.URL {
 }
 
 // do performs exactly one exchange and reads a bounded body. A business request
-// carries the fixed instance id; without one it is not sent at all.
+// carries the fixed instance id; without one it is not sent at all. A redirect
+// off the fixed loopback origin is refused before it is sent, so a 3xx answer
+// here can never have carried this request to another host.
 func (c *HostClient) do(ctx context.Context, method string, u *url.URL, body []byte, withInstance bool) (int, []byte, error) {
 	var instance string
 	if withInstance {

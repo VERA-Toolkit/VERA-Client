@@ -70,3 +70,21 @@
   fallback with an explicit unfinished/unknown state when the stream cannot be
   resumed, and a retry for an unknown turn start that reuses the same turn
   operation id.
+- Fixed the bound-draft retry: a retry of the operation identity that formed a
+  draft replays the original first-input receipt (or reconciles it by lookup
+  when the local association is gone) instead of being re-targeted at the formed
+  session and answered `409 target_mismatch`; it never sends a second Agent
+  request.
+- Both loopback HTTP clients now install a redirect policy: a 3xx is followed
+  only within the fixed loopback origin (same scheme, host and port), so a
+  cross-origin or non-loopback redirect cannot carry the admission body or the
+  `X-VERA-Agent-Instance` header to another host; the unfollowed 3xx is
+  classified like any other answer.
+- Hardened SSE consumption: `run_id` is mandatory and must name the run,
+  `event_id` is mandatory and must equal `run_id + ":" + seq`, a frame id
+  must match the seq, and frame data is bounded at 512 KiB / 8192 data lines
+  while the lines are appended instead of after the joined frame exists.
+- Aligned the page's model/tool counter wording with the implemented behavior:
+  health, history and stream reads are zero-call, while an explicit turn runs
+  the Agent's development fake model and may move its counter; no real provider
+  or tool is called.
