@@ -6,8 +6,10 @@ User-facing client and development-only local host.
 
 The SQLite-backed client store, a local draft journal for new sessions (the
 Agent is contacted only when the first input is sent), a thin store-before-send
-layer for session inputs, and a **local-development, loopback-only** local web
-host (`cmd/vera-client-host`) that serves one page and a same-origin JSON API on
+layer for session inputs, the M1 turn/run seam (explicit turn start, SSE
+consumption with seq ordering and resynchronisation, Stop, and durable history
+reads), and a **local-development, loopback-only** local web host
+(`cmd/vera-client-host`) that serves one page and a same-origin JSON API on
 loopback. The host checks the actual loopback `Host`, requires a same-origin
 `Origin` on mutations, and pins the Agent instance id at startup; it still has
 no authentication, authorization lifecycle, isolation, TLS or multi-user
@@ -51,8 +53,9 @@ cached afterwards). `scripts/check.sh` runs gofmt, vet, test and build.
 ## Package layout
 
 - Root library package: the local client store, the thin send layer, the local
-  draft journal, and the session-directory and legacy creation-journal extension
-  used by the local host.
+  draft journal, the M1 turn/run HTTP seam (`runwire.go`), the SSE event-stream
+  reader (`runstream.go`), and the session-directory and legacy
+  creation-journal extension used by the local host.
 - `cmd/vera-client-host/`: the development-only local web host.
 - `internal/hostapi/`: the page/API handler, session forwarding and local state
   merge.
@@ -169,6 +172,11 @@ go run ./cmd/vera-client-host --agent http://127.0.0.1:<agent-port> --listen 127
 | `GET /api/sessions` | One bounded Agent page, with unbound local drafts shown as new sessions and local state merged for those Agent session ids only. |
 | `GET /api/sessions/{id}` | Read one Agent session; an unbound draft id is answered from the store, and a bound draft resolves to its Agent session. |
 | `POST /api/sessions/{id}/inputs` | Store and send one input through the existing `Sender`. For an unbound draft this is the one `target.mode="new"` request that forms the session and binds the draft. |
+| `POST /api/sessions/{id}/turns` | Start one explicit turn for an already-accepted input operation. Idempotent by `operation_id`; never resends the input body. |
+| `GET /api/sessions/{id}/turns` | Read one bounded page of durable turn/message history. Zero model/tool calls; an unbound draft is an empty listed page with no Agent call. |
+| `GET /api/runs/{run_id}/events` | The run's SSE event stream, ordered by seq and resumable with `Last-Event-ID`/`after_seq`. |
+| `POST /api/runs/{run_id}/stop` | One idempotent Stop request; reports stop-requested, stopped, already-finished or stop-unknown separately. |
+| `GET /api/runs/{run_id}` | One durable run state and its assistant messages; read-only. |
 | `GET /api/lookup?kind=session-input\|session-create&id=...` | Read-only original-identity lookup; it never creates, resends or repairs local state. |
 
 The local API follows the session-input HTTP contract shape (branch fields named
@@ -331,6 +339,121 @@ multi-client service.
   listable, and known inputs stay in `state:v1:<session_id>`.
 - The page is not a task, execution or delivery projection, and the local index
   is not a platform-wide session catalog.
+
+## M1 turns, event stream, Stop and history
+
+> **LOCAL DEVELOPMENT ONLY.** The M1 seam is forwarded by the same loopback host
+> to the Agent development host. It adds no new listener, authentication,
+> authorization lifecycle, isolation or TLS. There is no WS/WSS: the live stream
+> is HTTP + SSE and the control plane is same-origin JSON.
+
+A turn is explicit. Accepting an input is not executing it: the page sends one
+`POST /api/sessions/{id}/turns` that references the accepted
+`input_operation_id`, receives a turn/run identity, and then reads that run's
+event stream. The turn-start request never carries content text and never
+re-admits or resends the input.
+
+### Turn start
+
+`POST /api/sessions/{id}/turns` body: `{"operation_id":"<uuid>",
+"input_operation_id":"<uuid>"}`.
+
+| Branch | Status | Body |
+| --- | --- | --- |
+| started | 201 | `{"outcome":"started","turn":<turnDoc>}` |
+| replayed (same operation id or same accepted input) | 200 | `{"outcome":"replayed","turn":<turnDoc>}` |
+| conflict (operation id used for another input, or input not admitted) | 409 | `refused/conflict` with the Agent's reason |
+| invalid body/session | 400 | `refused/invalid` |
+| denied / unsupported | 403 / 422 | `refused/<code>` |
+| Agent unreachable or unreadable | 502 | `unknown/agent-unreachable` |
+| storage unknown | 503 | `unknown/storage` |
+
+`turnDoc` is `{turn_id,run_id,session_id,input_operation_id,state,created_at,
+started_at,ended_at,summary}`; `ended_at` is null and `summary` empty while the
+turn is active. A retry reuses the same `operation_id` (the Agent replays the
+original turn); it never starts a second turn and never resends the input. An
+unbound local draft has no Agent session: its turn start is forwarded and the
+Agent's refusal is returned unchanged (no draft is invented as a session).
+
+### Event stream
+
+`GET /api/runs/{run_id}/events` is `text/event-stream`. Each frame is
+`id: <seq>` (the bare seq), `event: <type>`, and a JSON `data` envelope
+`{event_id,run_id,turn_id,seq,type,at,payload}`. Event types are
+`turn.started`, `message.started`, `message.delta`, `message.completed`,
+`turn.stopping`, `turn.completed`, `turn.stopped`, `turn.failed` and
+`turn.unknown`; only the last four are terminal. seq starts at 1 per run and
+never moves backwards.
+
+- **Ordering and deduplication.** A frame whose seq is not greater than the last
+  delivered seq is dropped, never shown twice. A seq jump is a gap: the host
+  closes the stream (the browser reconnects with `Last-Event-ID`) instead of
+  displaying a later event as contiguous.
+- **Resume.** A reconnect may carry the EventSource `Last-Event-ID` header or an
+  explicit `?after_seq=N`; the host forwards one consistent resume point in both
+  the header and the query. A resume point outside the Agent's bounded replay
+  window is answered `409 {"outcome":"resume_unavailable","snapshot_required":true,
+  "after_seq":N}`; the page then reads the durable history snapshot and shows the
+  gap/unfinished state. It does not re-run a model or a tool.
+- **Terminal only from the Agent.** The host never synthesizes a terminal event.
+  A stream that ends without one is a truncated run: the page keeps it
+  unfinished/unknown and never displays it as completed or as a success.
+- **Comments are not events.** SSE comments (for example `": heartbeat"`) carry
+  no seq and are not shown as progress.
+- History and stream reads are zero model/tool calls by construction: the Agent
+  M1 fake model is not on any read path, and this Client has no model or tool
+  adapter or Router dependency.
+
+### Stop
+
+`POST /api/runs/{run_id}/stop` body `{"operation_id":"<uuid>"}`; the operation
+id makes the request idempotent.
+
+| Outcome | Status | Meaning |
+| --- | --- | --- |
+| stop-requested | 202 | The Agent reliably accepted the Stop; actual stopping is **not proven**. A later `turn.stopped` is the proof. |
+| stopped | 200 | The run's terminal state is stopped. |
+| already-finished | 200 | The run was already terminal; its history was not rewritten. |
+| stop-unknown | 202 | The Agent cannot confirm either way. The run is not shown as stopped. |
+
+A missing/other-scope run is answered `200 gap` (`scope:"run"`) and stays
+unknown, not stopped. A Stop refusal keeps its closed code/status; an
+unreachable Agent is `502 unknown/agent-unreachable`. **Switching sessions,
+reading history, closing the page or losing the event stream never sends a
+Stop**: the only Stop route is an explicit `POST /api/runs/{run_id}/stop`.
+
+### History and run read
+
+`GET /api/sessions/{id}/turns?limit=&cursor=` (limit 1..200, default 50)
+returns `{"outcome":"listed","turns":[{"turn":<turnDoc>,"messages":[
+<messageDoc>]}],"has_more":bool,"next_cursor":null|"..."}` from durable Agent
+facts. `GET /api/runs/{run_id}` returns `{"outcome":"found","turn":<turnDoc>,
+"messages":[<messageDoc>]}` or `{"outcome":"gap","gap":{"reason":"unknown",
+"scope":"run"}}`. A `messageDoc` is `{run_id,message_id,role,state,text,digest,
+length,created_at,completed_at}`; a streaming message has empty
+`text`/`digest`/`length:0` and a null `completed_at`, and is never displayed as a
+final answer. Both reads are bounded, page-based, and never generate, complete,
+resume or re-run anything. An unbound draft is an empty listed history with no
+Agent call.
+
+The page keeps a transcript per selected session: durable history rows plus the
+live assistant text of an in-flight run. Each row shows the turn/run/input/state
+association, so the `input → turn → run → assistant message` chain can be
+checked on screen. Switching to another session only changes the view: the
+previous run's stream stays open (or is re-read from history/events when the page
+returns) and no Stop is sent.
+
+### Boundaries of the M1 step
+
+- No WS/WSS, no AG-UI wire compatibility, no multi-device, no offline queue.
+- No tool/M2, no task/work package, no cost confirmation; `turn.completed` means
+  the turn finished, not that a provider charge is confirmed.
+- The page's streamed text is display state only. It is not a receipt, not a
+  Router acknowledgement, and not a durable fact; the Agent's persisted
+  turn/message facts are the read authority.
+- Cross-process restart recovery of a live replay is not promised; after a
+  refresh the page reconnects from history/events and shows an incomplete run as
+  unfinished/unknown instead of re-running it.
 
 ## Thin send layer
 

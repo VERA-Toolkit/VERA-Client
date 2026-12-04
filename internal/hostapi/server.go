@@ -3,8 +3,8 @@
 // Package hostapi is the local, development-only web host of VERA-Client. It
 // serves one page and a small same-origin JSON API on loopback, forwards
 // session creation/list/get, input admission and identity lookup to the Agent
-// development host, and keeps the operation identities in the existing client
-// store.
+// development host, forwards the M1 turn/run/event-stream/Stop/history seam, and
+// keeps the operation identities in the existing client store.
 //
 // It adds no authentication, authorization lifecycle, isolation or TLS, and it
 // is not a security boundary. What it does check is the minimum wiring of the
@@ -115,6 +115,11 @@ func NewHandler(cfg Config) (http.Handler, error) {
 	mux.HandleFunc("POST /api/sessions", h.createSession)
 	mux.HandleFunc("GET /api/sessions/{id}", h.getSession)
 	mux.HandleFunc("POST /api/sessions/{id}/inputs", h.sendInput)
+	mux.HandleFunc("POST /api/sessions/{id}/turns", h.startTurn)
+	mux.HandleFunc("GET /api/sessions/{id}/turns", h.listTurns)
+	mux.HandleFunc("GET /api/runs/{run_id}", h.getRun)
+	mux.HandleFunc("GET /api/runs/{run_id}/events", h.streamRunEvents)
+	mux.HandleFunc("POST /api/runs/{run_id}/stop", h.stopRun)
 	mux.HandleFunc("GET /api/lookup", h.lookup)
 	return h.wrap(mux), nil
 }
