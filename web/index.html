@@ -932,7 +932,7 @@ function reviewField(label, value) {
   line.textContent = label + ": " + value;
   return line;
 }
-function renderReviewDecision(decision, suffix, stale) {
+function renderReviewDecision(decision, suffix, stale, summary) {
   const container = byId("review-record");
   container.replaceChildren();
   const article = document.createElement("article");
@@ -957,26 +957,52 @@ function renderReviewDecision(decision, suffix, stale) {
   article.append(reviewField("manifest sha256", candidate.manifest_sha256 || "unknown"));
   if (decision.reason) article.append(reviewField("reason", decision.reason));
   const evidence = Array.isArray(decision.evidence) ? decision.evidence : [];
+  // A summary row (the history page, or the stale branch's latest) carries only
+  // evidence_count: it says how many references the durable decision records but
+  // not their content. Render it from that count, never as a decision with no
+  // evidence.
+  const evidenceCount = summary ? (typeof decision.evidence_count === "number" ? decision.evidence_count : 0) : evidence.length;
   const evidenceHeading = document.createElement("h3");
-  evidenceHeading.textContent = "Evidence classes: reference and content (" + evidence.length + ")";
+  evidenceHeading.textContent = summary
+    ? "Evidence classes recorded (" + evidenceCount + ", summary)"
+    : "Evidence classes: reference and content (" + evidenceCount + ")";
   article.append(evidenceHeading);
-  if (evidence.length === 0) {
+  if (summary) {
+    const note = document.createElement("p");
+    note.className = "hint";
+    note.textContent = evidenceCount === 0
+      ? "This row is a decision summary: it records no evidence reference."
+      : "This row is a decision summary: it records " + evidenceCount + " evidence reference(s) but not their content. Read the decision by candidate for the full evidence.";
+    article.append(note);
+  } else if (evidence.length === 0) {
     const empty = document.createElement("p");
     empty.className = "state";
     empty.textContent = "No evidence was recorded with this decision.";
     article.append(empty);
   } else {
+    // The page attaches one class's content to the first reference of that class
+    // (reviewEvidenceRefs), so the class's later references share that content.
+    const contentKinds = new Set();
+    for (const ref of evidence) {
+      if (typeof ref.content === "string" && ref.content) contentKinds.add(ref.kind || "unknown class");
+    }
     const list = document.createElement("ul");
     list.className = "evidence-list";
     for (const ref of evidence) {
+      const kind = ref.kind || "unknown class";
       const item = document.createElement("li");
-      item.textContent = (ref.kind || "unknown class") + " · " + (ref.ref || "no reference");
+      item.textContent = kind + " · " + (ref.ref || "no reference");
       const content = typeof ref.content === "string" ? ref.content : "";
       if (content) {
         const body = document.createElement("pre");
         body.className = "document";
         body.textContent = content;
         item.append(body);
+      } else if (contentKinds.has(kind)) {
+        const shared = document.createElement("p");
+        shared.className = "state";
+        shared.textContent = "Content for this class is attached to the first reference of the class.";
+        item.append(shared);
       } else {
         const missing = document.createElement("p");
         missing.className = "state";
@@ -1128,7 +1154,7 @@ async function readReviewDecision() {
       const stale = body.stale || {};
       const latest = body.latest || {};
       const recordedSHA = stale.recorded_manifest_sha256 || (latest.candidate && latest.candidate.manifest_sha256) || "unknown";
-      renderReviewDecision(latest, "stale", "Stale: the newest decision for this task is bound to a different candidate manifest (" + recordedSHA + "). It does not bind the candidate being reviewed, and this page does not show it as the current acceptance.");
+      renderReviewDecision(latest, "stale", "Stale: the newest decision for this task is bound to a different candidate manifest (" + recordedSHA + "). It does not bind the candidate being reviewed, and this page does not show it as the current acceptance.", true);
       byId("review-state").textContent = "Stale (" + (stale.reason || "candidate_changed") + "): the recorded decision does not bind candidate " + sha + ". A new decision is required for the changed candidate; nothing was generated.";
       return;
     }

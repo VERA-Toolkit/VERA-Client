@@ -71,6 +71,11 @@
   truncated page. The page shows the candidate manifest and, for each class, the
   recorded reference and content; review reads and writes add no model/tool call.
   No new dependency.
+- Fixed the review read-back display: a history/stale summary row is rendered
+  from `evidence_count` and labelled as a summary instead of claiming the
+  decision recorded no evidence, and a class's second and later references are
+  shown as sharing the class content instead of as a class with no recorded
+  content.
 - Added the same five M1 routes to the local host (`POST/GET
   /api/sessions/{id}/turns`, `GET /api/runs/{id}/events`, `POST
   /api/runs/{id}/stop`, `GET /api/runs/{id}`) as same-origin forwards, with a

@@ -488,6 +488,9 @@ func TestReviewReadFoundGapStaleAndList(t *testing.T) {
 	if latest == nil || latest["decision_id"] != "decision-1" {
 		t.Fatalf("stale latest = %v", body["latest"])
 	}
+	if latest["evidence_count"] != float64(5) {
+		t.Fatalf("stale latest evidence_count = %v; want 5", latest["evidence_count"])
+	}
 
 	// history listing without a candidate digest
 	mode = "found"
@@ -658,6 +661,79 @@ func TestReviewPageShowsFiveClassesAndGating(t *testing.T) {
 		if !strings.Contains(page, needle) {
 			t.Fatalf("page does not contain %q", needle)
 		}
+	}
+}
+
+// TestReviewPageReviewSummaryAndSharedClassContent pins the read-back display
+// rules: a summary row (the history page or the stale branch's latest) carries
+// evidence_count but no evidence array, so the page must render the count and
+// never claim the decision recorded no evidence; within a full record, a class's
+// second and later references share the recorded class content instead of being
+// shown as a class with no recorded content.
+func TestReviewPageReviewSummaryAndSharedClassContent(t *testing.T) {
+	agent := newReviewFakeAgent(t)
+	srv := newHost(t, newTestKV(), agent.srv.URL)
+	resp, err := http.Get(srv.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	page := string(raw)
+
+	start := strings.Index(page, "function renderReviewDecision(")
+	if start < 0 {
+		t.Fatal("the page no longer defines renderReviewDecision")
+	}
+	end := strings.Index(page[start:], "\nfunction renderReviewHistory(")
+	if end < 0 {
+		t.Fatal("renderReviewHistory no longer follows renderReviewDecision")
+	}
+	fn := page[start : start+end]
+
+	// The summary branch is a separate first arm: it renders the persisted count,
+	// says it is a summary and never makes the false "no evidence" claim.
+	summaryStart := strings.Index(fn, "const evidenceCount = summary ?")
+	emptyStart := strings.Index(fn, "} else if (evidence.length === 0) {")
+	if summaryStart < 0 || emptyStart < summaryStart {
+		t.Fatalf("renderReviewDecision no longer separates the summary branch from an empty full record")
+	}
+	summaryBranch := fn[summaryStart:emptyStart]
+	for _, needle := range []string{
+		"decision.evidence_count",
+		"This row is a decision summary",
+		"evidence reference(s)",
+	} {
+		if !strings.Contains(summaryBranch, needle) {
+			t.Errorf("summary branch does not contain %q", needle)
+		}
+	}
+	if strings.Contains(summaryBranch, "No evidence was recorded") {
+		t.Error("summary branch still claims the decision recorded no evidence")
+	}
+
+	// A class's repeated references share the content of the class.
+	for _, needle := range []string{
+		"const contentKinds = new Set();",
+		"contentKinds.has(kind)",
+		"attached to the first reference of the class",
+	} {
+		if !strings.Contains(fn, needle) {
+			t.Errorf("renderReviewDecision does not contain %q", needle)
+		}
+	}
+	if !strings.Contains(fn, "This class has no recorded content.") {
+		t.Error("a class with genuinely no recorded content is no longer reported")
+	}
+
+	// The stale branch passes the summary latest to the summary form.
+	staleStart := strings.Index(page, "renderReviewDecision(latest, \"stale\",")
+	if staleStart < 0 {
+		t.Fatal("the stale branch no longer renders the latest decision")
+	}
+	staleEnd := strings.Index(page[staleStart:], ");")
+	if staleEnd < 0 || !strings.Contains(page[staleStart:staleStart+staleEnd], ", true") {
+		t.Fatalf("the stale branch does not use the summary form")
 	}
 }
 
