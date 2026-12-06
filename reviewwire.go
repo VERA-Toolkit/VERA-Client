@@ -3,6 +3,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -17,22 +18,29 @@ import (
 // route the Agent development host owns:
 //
 //	POST /review-decisions   record one human decision bound to a candidate
-//	                         manifest and its evidence references
+//	                         manifest and its five mandatory evidence classes
 //	GET  /review-decisions   read one decision by candidate (task_id plus
-//	                         manifest_sha256) or the bounded decision history
-//	                         of a task
+//	                         manifest_sha256), which is found or gap, or the
+//	                         bounded decision-history summary page of a task
 //
 // The Client only forwards and displays such a decision. It never resolves an
-// evidence reference to its content, never commits, pushes, deploys or
-// publishes, and never contacts a model, a Router or a tool. The wire
-// spellings below are this batch's Go-side placeholders, not a frozen
-// encoding: the Agent module owns the same spellings until the contract freezes
-// them.
+// evidence reference, never commits, pushes, deploys or publishes, and never
+// contacts a model, a Router or a tool. The wire spellings below are this
+// batch's Go-side placeholders, not a frozen encoding: the Agent module owns
+// the same spellings until the contract freezes them.
 //
-// An evidence reference is an opaque identifier or digest (m3review.EvidenceRef
-// on the Agent side), never the evidence body. The Client must keep that
-// distinction: it displays the reference it was given and says that resolving it
-// to content is a later seam, instead of inventing or fetching a body.
+// Each evidence class carries an opaque reference (identifier or digest) plus
+// the bounded content the human reviewed. The content is packet text the
+// reviewer supplied: the Client displays it but never fetches it, labels its
+// source or invents it. The Agent returns found/gap only; stale is derived by
+// this module from one bounded history read after a gap, and is never inferred
+// from a locally computed manifest hash.
+//
+// Size bounds are shared with the Agent: a 1 MiB candidate manifest, 64 KiB of
+// content per evidence class, 256 KiB in total, one 2 MiB request body and one
+// 2 MiB response read. The history page is a summary page (no candidate
+// manifest, no evidence content), so it can never exceed that read bound; the
+// single by-candidate read returns the full record.
 
 // reviewEvidenceKinds is the closed vocabulary of the five mandatory evidence
 // classes in display order (grill decision D8). An accept requires at least one
@@ -50,6 +58,31 @@ var reviewEvidenceKinds = []string{
 // Agent's storage bound so the local host can refuse an unusable page size
 // before forwarding it.
 const MaxReviewDecisionListLimit = 100
+
+// Review packet bounds, mirrored from the Agent's m3review bounds. The Client
+// refuses an unusable packet before it is forwarded; the Agent enforces the
+// same values again.
+const (
+	// MaxReviewManifestBytes bounds the candidate manifest document (the Agent's
+	// m3review.MaxCandidateManifestBytes).
+	MaxReviewManifestBytes = 1 << 20
+	// MaxReviewEvidenceContentBytes bounds one evidence class content.
+	MaxReviewEvidenceContentBytes = 64 << 10
+	// MaxReviewEvidenceContentTotalBytes bounds the content of the whole packet.
+	MaxReviewEvidenceContentTotalBytes = 256 << 10
+	// MaxReviewReferenceBytes bounds one opaque evidence reference.
+	MaxReviewReferenceBytes = 512
+	// MaxReviewIdentifierBytes bounds a task or operation id.
+	MaxReviewIdentifierBytes = 256
+	// MaxReviewRequestBytes bounds one review POST body: the 1 MiB manifest
+	// bound plus the 256 KiB content bound and the JSON envelope/escaping
+	// allowance. The Agent development host uses the same route bound.
+	MaxReviewRequestBytes = 2 << 20
+	// MaxReviewResponseBytes bounds one Agent answer read on the review seam. The
+	// by-candidate answer returns the full record (manifest plus content), so it
+	// needs the same bound as the request; the history page is summaries only.
+	MaxReviewResponseBytes = 2 << 20
+)
 
 // ReviewEvidenceKinds returns a copy of the five mandatory evidence classes in
 // display order.
@@ -69,10 +102,13 @@ func IsReviewEvidenceKind(kind string) bool {
 }
 
 // ReviewEvidenceRef is one opaque reference to an evidence document the human
-// saw. Ref is an identifier or digest, never the evidence body.
+// saw plus the bounded content of that class. Ref is an identifier or digest;
+// Content is the packet text the reviewer supplied and this page displays. The
+// Client never fetches or invents either.
 type ReviewEvidenceRef struct {
-	Kind string `json:"kind"`
-	Ref  string `json:"ref"`
+	Kind    string `json:"kind"`
+	Ref     string `json:"ref"`
+	Content string `json:"content,omitempty"`
 }
 
 // ReviewCandidateKey is the content-addressed identity of the candidate a
@@ -182,13 +218,30 @@ const (
 	ReviewListIndeterminate
 )
 
+// ReviewDecisionSummary is one history-page row: the durable decision facts and
+// the candidate key. The candidate manifest and the evidence content are not
+// part of a list row, so one page can never exceed the read bound and a page is
+// never truncated into an unreadable answer.
+type ReviewDecisionSummary struct {
+	SchemaVersion int                `json:"schema_version"`
+	DecisionID    string             `json:"decision_id"`
+	OperationID   string             `json:"operation_id"`
+	Candidate     ReviewCandidateKey `json:"candidate"`
+	EvidenceCount int                `json:"evidence_count"`
+	Decision      string             `json:"decision"`
+	Reason        string             `json:"reason,omitempty"`
+	Actor         string             `json:"actor"`
+	DecidedAt     string             `json:"decided_at"`
+	RecordSHA256  string             `json:"record_sha256"`
+}
+
 // ReviewListResult is the classified outcome of one decision-history page.
-// Records is non-nil for a successful page, so an empty history stays
+// Rows is non-nil for a successful page, so an empty history stays
 // distinguishable from a failed read.
 type ReviewListResult struct {
 	Kind         ReviewListKind
 	TaskID       string
-	Records      []ReviewRecord
+	Rows         []ReviewDecisionSummary
 	Refusal      *Refusal
 	UnknownStage string
 	Detail       string
@@ -207,13 +260,13 @@ type reviewCreateBody struct {
 // reviewEnvelope covers the discriminator and branch fields of one review
 // answer.
 type reviewEnvelope struct {
-	Outcome   string         `json:"outcome"`
-	Decision  *ReviewRecord  `json:"decision"`
-	Decisions []ReviewRecord `json:"decisions"`
-	TaskID    string         `json:"task_id"`
-	Gap       *GapInfo       `json:"gap"`
-	Refusal   *Refusal       `json:"refusal"`
-	Stage     string         `json:"stage"`
+	Outcome   string                  `json:"outcome"`
+	Decision  *ReviewRecord           `json:"decision"`
+	Decisions []ReviewDecisionSummary `json:"decisions"`
+	TaskID    string                  `json:"task_id"`
+	Gap       *GapInfo                `json:"gap"`
+	Refusal   *Refusal                `json:"refusal"`
+	Stage     string                  `json:"stage"`
 }
 
 // CreateReviewDecision records one human decision bound to a candidate. It is
@@ -223,21 +276,28 @@ type reviewEnvelope struct {
 func (c *HostClient) CreateReviewDecision(ctx context.Context, req ReviewCreateRequest) (ReviewWriteResult, error) {
 	operationID := strings.TrimSpace(req.OperationID)
 	if !validReviewOperationID(operationID) {
-		return ReviewWriteResult{}, fmt.Errorf("client sender: operation id must be 1-256 non-space, control-free characters")
+		return ReviewWriteResult{}, fmt.Errorf("client sender: operation id must be 1-256 control-free characters")
 	}
 	if len(req.CandidateManifest) == 0 {
 		return ReviewWriteResult{}, fmt.Errorf("client sender: candidate manifest is required")
 	}
+	if len(req.CandidateManifest) > MaxReviewManifestBytes {
+		return ReviewWriteResult{}, fmt.Errorf("client sender: candidate manifest exceeds %d bytes", MaxReviewManifestBytes)
+	}
+	if !json.Valid(req.CandidateManifest) {
+		return ReviewWriteResult{}, fmt.Errorf("client sender: candidate manifest must be exactly one JSON value")
+	}
 	if req.Decision != "accept" && req.Decision != "reject" {
 		return ReviewWriteResult{}, fmt.Errorf("client sender: decision must be accept or reject")
 	}
-	body, err := json.Marshal(reviewCreateBody{
-		OperationID:       operationID,
-		CandidateManifest: req.CandidateManifest,
-		Evidence:          req.Evidence,
-		Decision:          req.Decision,
-		Reason:            req.Reason,
-	})
+	evidence, err := normalizeReviewEvidence(req.Evidence, req.Decision)
+	if err != nil {
+		return ReviewWriteResult{}, err
+	}
+	// The candidate manifest is embedded from the caller's raw bytes, never
+	// re-encoded through a Go value: the text the reviewer supplied is the text
+	// the Agent receives and canonicalises.
+	body, err := marshalReviewCreateBody(operationID, req.CandidateManifest, evidence, req.Decision, req.Reason)
 	if err != nil {
 		return ReviewWriteResult{}, fmt.Errorf("client sender: encode review decision: %w", err)
 	}
@@ -248,13 +308,117 @@ func (c *HostClient) CreateReviewDecision(ctx context.Context, req ReviewCreateR
 	return classifyReviewWrite(status, raw), nil
 }
 
+// marshalReviewCreateBody builds the review write body by embedding the caller's
+// raw candidate-manifest bytes. Marshalling a json.RawMessage would compact the
+// document and break the byte-for-byte passthrough the review contract promises.
+func marshalReviewCreateBody(operationID string, manifest json.RawMessage, evidence []ReviewEvidenceRef, decision, reason string) ([]byte, error) {
+	operation, err := json.Marshal(operationID)
+	if err != nil {
+		return nil, err
+	}
+	encodedEvidence, err := json.Marshal(evidence)
+	if err != nil {
+		return nil, err
+	}
+	encodedDecision, err := json.Marshal(decision)
+	if err != nil {
+		return nil, err
+	}
+	encodedReason, err := json.Marshal(reason)
+	if err != nil {
+		return nil, err
+	}
+	var body bytes.Buffer
+	body.Grow(len(manifest) + len(encodedEvidence) + 128)
+	body.WriteString(`{"operation_id":`)
+	body.Write(operation)
+	body.WriteString(`,"candidate_manifest":`)
+	body.Write(manifest)
+	body.WriteString(`,"evidence":`)
+	body.Write(encodedEvidence)
+	body.WriteString(`,"decision":`)
+	body.Write(encodedDecision)
+	body.WriteString(`,"reason":`)
+	body.Write(encodedReason)
+	body.WriteString(`}`)
+	return body.Bytes(), nil
+}
+
+// normalizeReviewEvidence validates, trims and de-duplicates the five evidence
+// classes and enforces the shared packet bounds. An accept needs a reference
+// and non-blank content in every class; reject may carry none. The Agent
+// re-validates the same rules, so this only prevents an unusable packet from
+// being sent.
+func normalizeReviewEvidence(refs []ReviewEvidenceRef, decision string) ([]ReviewEvidenceRef, error) {
+	if decision != "accept" && decision != "reject" {
+		return nil, fmt.Errorf("client sender: decision must be accept or reject")
+	}
+	evidence := make([]ReviewEvidenceRef, 0, len(refs))
+	seen := make(map[string]bool, len(refs))
+	classes := make(map[string]bool, len(refs))
+	classContent := make(map[string]int, len(refs))
+	totalContent := 0
+	for _, ref := range refs {
+		kind := strings.TrimSpace(ref.Kind)
+		if !IsReviewEvidenceKind(kind) {
+			return nil, fmt.Errorf("client sender: evidence kind %q is not one of the five mandatory classes", kind)
+		}
+		reference := strings.TrimSpace(ref.Ref)
+		if reference == "" || len(reference) > MaxReviewReferenceBytes {
+			return nil, fmt.Errorf("client sender: evidence reference must be 1-%d non-space characters", MaxReviewReferenceBytes)
+		}
+		if len(ref.Content) > MaxReviewEvidenceContentBytes {
+			return nil, fmt.Errorf("client sender: evidence content for class %q exceeds %d bytes", kind, MaxReviewEvidenceContentBytes)
+		}
+		classContent[kind] += len(ref.Content)
+		if classContent[kind] > MaxReviewEvidenceContentBytes {
+			return nil, fmt.Errorf("client sender: evidence content for class %q exceeds the %d-byte class bound", kind, MaxReviewEvidenceContentBytes)
+		}
+		totalContent += len(ref.Content)
+		if totalContent > MaxReviewEvidenceContentTotalBytes {
+			return nil, fmt.Errorf("client sender: evidence content exceeds the %d-byte total bound", MaxReviewEvidenceContentTotalBytes)
+		}
+		key := kind + "\x00" + reference
+		if seen[key] {
+			return nil, fmt.Errorf("client sender: duplicate evidence reference %q", reference)
+		}
+		seen[key] = true
+		classes[kind] = true
+		evidence = append(evidence, ReviewEvidenceRef{Kind: kind, Ref: reference, Content: ref.Content})
+	}
+	if decision == "accept" {
+		for _, kind := range reviewEvidenceKinds {
+			if !classes[kind] {
+				return nil, fmt.Errorf("client sender: an accept requires evidence in class %q", kind)
+			}
+			if !classHasContent(evidence, kind) {
+				return nil, fmt.Errorf("client sender: an accept requires the content of class %q", kind)
+			}
+		}
+	}
+	if len(evidence) == 0 {
+		return nil, nil
+	}
+	return evidence, nil
+}
+
+// classHasContent reports whether the class carries non-blank packet content.
+func classHasContent(evidence []ReviewEvidenceRef, kind string) bool {
+	for _, ref := range evidence {
+		if ref.Kind == kind && strings.TrimSpace(ref.Content) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // ReviewDecisionByCandidate reads the newest decision bound to exactly one
 // candidate. A changed candidate therefore reads as a gap, never as an older
 // acceptance. It is a read: no model, tool or execution is involved.
 func (c *HostClient) ReviewDecisionByCandidate(ctx context.Context, taskID, manifestSHA256 string) (ReviewReadResult, error) {
 	taskID = strings.TrimSpace(taskID)
 	if !validReviewOperationID(taskID) {
-		return ReviewReadResult{}, fmt.Errorf("client sender: task id must be 1-256 non-space, control-free characters")
+		return ReviewReadResult{}, fmt.Errorf("client sender: task id must be 1-256 control-free characters")
 	}
 	if !isLowerHexSHA256(manifestSHA256) {
 		return ReviewReadResult{}, fmt.Errorf("client sender: manifest sha256 must be 64 lowercase hex digits")
@@ -276,7 +440,7 @@ func (c *HostClient) ListReviewDecisions(ctx context.Context, taskID string, lim
 		return ReviewListResult{}, fmt.Errorf("client sender: task id must be 1-256 non-space, control-free characters")
 	}
 	if limit < 0 || limit > MaxReviewDecisionListLimit {
-		return ReviewListResult{}, fmt.Errorf("client sender: decision limit %d is outside 1..%d", limit, MaxReviewDecisionListLimit)
+		return ReviewListResult{}, fmt.Errorf("client sender: decision limit %d is outside 0..%d (0 means the Agent default)", limit, MaxReviewDecisionListLimit)
 	}
 	query := url.Values{"task_id": {taskID}}
 	if limit > 0 {
@@ -337,8 +501,8 @@ func classifyReviewRead(status int, raw []byte) ReviewReadResult {
 	return ReviewReadResult{Kind: ReviewReadIndeterminate, UnknownStage: reviewUnknownStage(status, env), Detail: statusCategory(status)}
 }
 
-// classifyReviewList maps one decision-history answer. The page is bounded by
-// the Agent; the Client does not re-sort or page it.
+// classifyReviewList maps one decision-history summary answer. The page is
+// bounded by the Agent; the Client does not re-sort or page it.
 func classifyReviewList(status int, raw []byte) ReviewListResult {
 	var env reviewEnvelope
 	_ = json.Unmarshal(raw, &env)
@@ -346,14 +510,14 @@ func classifyReviewList(status int, raw []byte) ReviewListResult {
 		if env.Outcome != "listed" {
 			return ReviewListResult{Kind: ReviewListIndeterminate, Detail: "missing_list_branch"}
 		}
-		records := make([]ReviewRecord, 0, len(env.Decisions))
+		rows := make([]ReviewDecisionSummary, 0, len(env.Decisions))
 		for i := range env.Decisions {
-			if !reviewRecordUsable(&env.Decisions[i]) {
+			if !reviewSummaryUsable(&env.Decisions[i]) {
 				return ReviewListResult{Kind: ReviewListIndeterminate, Detail: "unusable_decision_row"}
 			}
-			records = append(records, env.Decisions[i])
+			rows = append(rows, env.Decisions[i])
 		}
-		return ReviewListResult{Kind: ReviewListOK, TaskID: env.TaskID, Records: records}
+		return ReviewListResult{Kind: ReviewListOK, TaskID: env.TaskID, Rows: rows}
 	}
 	if ref, refused := classifyRefusal(status, wireEnvelope{Outcome: env.Outcome, Refusal: env.Refusal}); refused {
 		return ReviewListResult{Kind: ReviewListRefused, Refusal: ref}
@@ -373,6 +537,18 @@ func reviewRecordUsable(record *ReviewRecord) bool {
 		record.Candidate.ManifestSHA256 != ""
 }
 
+// reviewSummaryUsable reports whether a history row names its identity and the
+// candidate it binds.
+func reviewSummaryUsable(row *ReviewDecisionSummary) bool {
+	if row == nil {
+		return false
+	}
+	return row.DecisionID != "" &&
+		(row.Decision == "accept" || row.Decision == "reject") &&
+		row.Candidate.TaskID != "" &&
+		row.Candidate.ManifestSHA256 != ""
+}
+
 // reviewUnknownStage names the technical stage of an unusable review answer.
 func reviewUnknownStage(status int, env reviewEnvelope) string {
 	if env.Stage != "" {
@@ -386,9 +562,9 @@ func reviewUnknownStage(status int, env reviewEnvelope) string {
 
 // validReviewOperationID reports whether a task or operation id can name exactly
 // one review fact. The Agent bounds it at 256 bytes; it may not carry control
-// characters.
+// characters (inner spaces are allowed and are not trimmed here).
 func validReviewOperationID(value string) bool {
-	if value == "" || len(value) > 256 {
+	if value == "" || len(value) > MaxReviewIdentifierBytes {
 		return false
 	}
 	return strings.IndexFunc(value, unicode.IsControl) < 0

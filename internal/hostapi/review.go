@@ -18,14 +18,17 @@ import (
 // decisions back by candidate (task_id plus manifest_sha256) or by task
 // history. This file owns only what a review surface may own:
 //
-//   - it displays the candidate manifest and the evidence references the
-//     reviewer supplied (an evidence reference is an opaque kind+ref, never the
-//     evidence body);
+//   - it displays the candidate manifest and, for each of the five mandatory
+//     evidence classes, the opaque reference plus the bounded content the
+//     reviewer supplied;
 //   - it refuses an accept that is missing any of the five mandatory evidence
-//     classes, so a candidate can never be shown as acceptable while one class
-//     is missing (grill decision D8);
-//   - it never resolves a reference to content, never commits, pushes, deploys
-//     or publishes, and calls no model, Router or tool.
+//     classes, or whose class content is missing or over its bound, so a
+//     candidate can never be shown as acceptable while one class is not
+//     readable (grill decision D8);
+//   - it never resolves a reference to content, never fetches a body, never
+//     labels a source, never commits, pushes, deploys or publishes, and calls
+//     no model, Router or tool. The content is packet text the reviewer typed,
+//     not a claim about where it came from.
 //
 // The Agent remains the authority: it re-validates the five classes, binds the
 // canonical candidate manifest, fixes the actor and the decision time, and
@@ -34,16 +37,19 @@ import (
 
 const (
 	// maxReviewRequestBytes bounds one local review write body. It is larger than
-	// the ordinary API bound because the body carries the candidate manifest
-	// document, which the Agent bounds at 1 MiB, plus the evidence references.
-	maxReviewRequestBytes = 2 << 20
+	// the ordinary API bound because the body carries the 1 MiB candidate
+	// manifest plus the bounded evidence content; it is the same 2 MiB bound the
+	// Client library uses and the Agent review route enforces.
+	maxReviewRequestBytes = client.MaxReviewRequestBytes
 
 	// The Agent's bounds, mirrored so an unusable request is refused here before
 	// it is forwarded.
-	maxReviewManifestBytes   = 1 << 20
-	maxReviewReferenceBytes  = 512
-	maxReviewReasonBytes     = 2000
-	maxReviewIdentifierBytes = 256
+	maxReviewManifestBytes             = client.MaxReviewManifestBytes
+	maxReviewEvidenceContentBytes      = client.MaxReviewEvidenceContentBytes
+	maxReviewEvidenceContentTotalBytes = client.MaxReviewEvidenceContentTotalBytes
+	maxReviewReferenceBytes            = client.MaxReviewReferenceBytes
+	maxReviewReasonBytes               = 2000
+	maxReviewIdentifierBytes           = client.MaxReviewIdentifierBytes
 )
 
 // reviewDecisionRequest is the whole body of POST /api/review-decisions. It
@@ -58,10 +64,12 @@ type reviewDecisionRequest struct {
 	Reason            string               `json:"reason"`
 }
 
-// reviewEvidenceWire is one supplied evidence reference.
+// reviewEvidenceWire is one supplied evidence class: an opaque reference plus
+// the bounded content the reviewer typed for that class.
 type reviewEvidenceWire struct {
-	Kind string `json:"kind"`
-	Ref  string `json:"ref"`
+	Kind    string `json:"kind"`
+	Ref     string `json:"ref"`
+	Content string `json:"content,omitempty"`
 }
 
 // reviewCandidateFacts is the read-only view of a candidate manifest this host
@@ -80,8 +88,8 @@ type reviewCandidateFacts struct {
 }
 
 // reviewDecisionView is the page-facing projection of one durable decision. The
-// evidence list stays a list of references; the candidate manifest is the exact
-// stored document.
+// evidence list carries each reference with its recorded content; the candidate
+// manifest is the exact stored document.
 type reviewDecisionView struct {
 	SchemaVersion     int                        `json:"schema_version"`
 	DecisionID        string                     `json:"decision_id"`
@@ -115,11 +123,27 @@ type reviewFoundResponse struct {
 	Decision reviewDecisionView `json:"decision"`
 }
 
+// reviewDecisionSummaryView is the page-facing projection of one history row.
+// A history row never carries the candidate manifest or the evidence content: a
+// page of full records could exceed the Agent read bound and be truncated.
+type reviewDecisionSummaryView struct {
+	SchemaVersion int                       `json:"schema_version"`
+	DecisionID    string                    `json:"decision_id"`
+	OperationID   string                    `json:"operation_id"`
+	Candidate     client.ReviewCandidateKey `json:"candidate"`
+	EvidenceCount int                       `json:"evidence_count"`
+	Decision      string                    `json:"decision"`
+	Reason        string                    `json:"reason,omitempty"`
+	Actor         string                    `json:"actor"`
+	DecidedAt     string                    `json:"decided_at"`
+	RecordSHA256  string                    `json:"record_sha256"`
+}
+
 // reviewListResponse is the listed branch of the history read.
 type reviewListResponse struct {
-	Outcome   string               `json:"outcome"`
-	TaskID    string               `json:"task_id"`
-	Decisions []reviewDecisionView `json:"decisions"`
+	Outcome   string                      `json:"outcome"`
+	TaskID    string                      `json:"task_id"`
+	Decisions []reviewDecisionSummaryView `json:"decisions"`
 }
 
 // reviewStaleInfo explains why an existing decision no longer binds the
@@ -135,12 +159,12 @@ type reviewStaleInfo struct {
 
 // reviewStaleResponse is the stale branch: the candidate was decided earlier,
 // the candidate changed since, and the old decision must not be shown as valid
-// for the new candidate. Latest is the newest decision of the task, explicitly
-// marked in its binding as stale, never as the current acceptance.
+// for the new candidate. Latest is the newest decision of the task as a summary,
+// explicitly marked as stale in its binding, never as the current acceptance.
 type reviewStaleResponse struct {
-	Outcome string             `json:"outcome"`
-	Stale   reviewStaleInfo    `json:"stale"`
-	Latest  reviewDecisionView `json:"latest"`
+	Outcome string                    `json:"outcome"`
+	Stale   reviewStaleInfo           `json:"stale"`
+	Latest  reviewDecisionSummaryView `json:"latest"`
 }
 
 // createReviewDecision forwards one human decision. The five-class gate and the
@@ -270,7 +294,7 @@ func (h *handler) readReviewDecisions(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, reviewListResponse{
 			Outcome:   "listed",
 			TaskID:    result.TaskID,
-			Decisions: reviewDecisionViewsOf(result.Records),
+			Decisions: reviewDecisionSummariesOf(result.Rows),
 		})
 	case client.ReviewListRefused:
 		h.writeAgentRefusal(w, result.Refusal)
@@ -294,8 +318,8 @@ func (h *handler) readReviewDecisionByCandidate(w http.ResponseWriter, r *http.R
 		writeJSON(w, http.StatusOK, reviewFoundResponse{Outcome: "found", Decision: reviewDecisionViewOf(result.Record)})
 	case client.ReviewReadGap:
 		history, historyErr := h.host.ListReviewDecisions(r.Context(), taskID, 1)
-		if historyErr == nil && history.Kind == client.ReviewListOK && len(history.Records) > 0 {
-			latest := &history.Records[0]
+		if historyErr == nil && history.Kind == client.ReviewListOK && len(history.Rows) > 0 {
+			latest := &history.Rows[0]
 			writeJSON(w, http.StatusOK, reviewStaleResponse{
 				Outcome: "stale",
 				Stale: reviewStaleInfo{
@@ -305,7 +329,7 @@ func (h *handler) readReviewDecisionByCandidate(w http.ResponseWriter, r *http.R
 					RecordedManifestSHA256:  latest.Candidate.ManifestSHA256,
 					RecordedDecisionID:      latest.DecisionID,
 				},
-				Latest: reviewDecisionViewOf(latest),
+				Latest: reviewDecisionSummaryViewOf(latest),
 			})
 			return
 		}
@@ -335,13 +359,16 @@ func validateReviewCandidate(raw json.RawMessage) error {
 	return nil
 }
 
-// normalizeReviewEvidence validates and de-duplicates the five evidence classes.
-// It returns the evidence list and a closed refusal reason ("" when usable).
-// Accept requires one reference in every mandatory class; reject may carry none.
+// normalizeReviewEvidence validates and de-duplicates the five evidence classes
+// and enforces the shared content bounds. It returns the evidence list and a
+// closed refusal reason ("" when usable). Accept requires a reference and its
+// content in every mandatory class; reject may carry none.
 func normalizeReviewEvidence(refs []reviewEvidenceWire, decision string) ([]client.ReviewEvidenceRef, string) {
 	evidence := make([]client.ReviewEvidenceRef, 0, len(refs))
-	seen := make(map[client.ReviewEvidenceRef]bool, len(refs))
+	seen := make(map[string]bool, len(refs))
 	classes := make(map[string]bool, len(refs))
+	classContent := make(map[string]int, len(refs))
+	totalContent := 0
 	for _, ref := range refs {
 		kind := strings.TrimSpace(ref.Kind)
 		if !client.IsReviewEvidenceKind(kind) {
@@ -351,18 +378,32 @@ func normalizeReviewEvidence(refs []reviewEvidenceWire, decision string) ([]clie
 		if trimmed == "" || len(trimmed) > maxReviewReferenceBytes {
 			return nil, "invalid_evidence_ref"
 		}
-		item := client.ReviewEvidenceRef{Kind: kind, Ref: trimmed}
-		if seen[item] {
+		if len(ref.Content) > maxReviewEvidenceContentBytes {
+			return nil, "invalid_evidence_content"
+		}
+		classContent[kind] += len(ref.Content)
+		if classContent[kind] > maxReviewEvidenceContentBytes {
+			return nil, "invalid_evidence_content"
+		}
+		totalContent += len(ref.Content)
+		if totalContent > maxReviewEvidenceContentTotalBytes {
+			return nil, "invalid_evidence_content"
+		}
+		key := kind + "\x00" + trimmed
+		if seen[key] {
 			return nil, "duplicate_evidence_ref"
 		}
-		seen[item] = true
+		seen[key] = true
 		classes[kind] = true
-		evidence = append(evidence, item)
+		evidence = append(evidence, client.ReviewEvidenceRef{Kind: kind, Ref: trimmed, Content: ref.Content})
 	}
 	if decision == "accept" {
 		for _, kind := range client.ReviewEvidenceKinds() {
 			if !classes[kind] {
 				return nil, "missing_evidence_class"
+			}
+			if !reviewClassHasContent(evidence, kind) {
+				return nil, "missing_evidence_content"
 			}
 		}
 	}
@@ -374,8 +415,21 @@ func normalizeReviewEvidence(refs []reviewEvidenceWire, decision string) ([]clie
 	return evidence, ""
 }
 
+// reviewClassHasContent reports whether one mandatory class carries non-blank
+// packet content. An accept needs readable content for every class, not just a
+// reference.
+func reviewClassHasContent(evidence []client.ReviewEvidenceRef, kind string) bool {
+	for _, ref := range evidence {
+		if ref.Kind == kind && strings.TrimSpace(ref.Content) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // reviewDecisionViewOf projects one Agent decision for the page. The candidate
-// manifest is passed through verbatim; the evidence entries stay references.
+// manifest is passed through verbatim; the evidence entries keep their reference
+// and the bounded content the reviewer supplied.
 func reviewDecisionViewOf(record *client.ReviewRecord) reviewDecisionView {
 	if record == nil {
 		return reviewDecisionView{Evidence: []client.ReviewEvidenceRef{}}
@@ -399,11 +453,30 @@ func reviewDecisionViewOf(record *client.ReviewRecord) reviewDecisionView {
 	}
 }
 
-// reviewDecisionViewsOf projects one page of decisions.
-func reviewDecisionViewsOf(records []client.ReviewRecord) []reviewDecisionView {
-	views := make([]reviewDecisionView, 0, len(records))
-	for i := range records {
-		views = append(views, reviewDecisionViewOf(&records[i]))
+// reviewDecisionSummaryViewOf projects one history row for the page.
+func reviewDecisionSummaryViewOf(row *client.ReviewDecisionSummary) reviewDecisionSummaryView {
+	if row == nil {
+		return reviewDecisionSummaryView{}
+	}
+	return reviewDecisionSummaryView{
+		SchemaVersion: row.SchemaVersion,
+		DecisionID:    row.DecisionID,
+		OperationID:   row.OperationID,
+		Candidate:     row.Candidate,
+		EvidenceCount: row.EvidenceCount,
+		Decision:      row.Decision,
+		Reason:        row.Reason,
+		Actor:         row.Actor,
+		DecidedAt:     row.DecidedAt,
+		RecordSHA256:  row.RecordSHA256,
+	}
+}
+
+// reviewDecisionSummariesOf projects one page of history rows.
+func reviewDecisionSummariesOf(rows []client.ReviewDecisionSummary) []reviewDecisionSummaryView {
+	views := make([]reviewDecisionSummaryView, 0, len(rows))
+	for i := range rows {
+		views = append(views, reviewDecisionSummaryViewOf(&rows[i]))
 	}
 	return views
 }

@@ -60,12 +60,17 @@
   WS/WSS.
 - Added the M3 human-review decision seam (#287): `POST /review-decisions` and
   `GET /review-decisions` forwarding on the loopback host, with the five
-  mandatory evidence reference classes required for an accept, byte-for-byte
-  candidate-manifest forwarding, created/replayed/conflict outcomes, and a
-  by-candidate read that reports `gap` or `stale` instead of an older
-  acceptance. The page shows the candidate manifest and opaque evidence refs
-  only — resolving a ref to its content is a later seam — and review reads and
-  writes add no model/tool call. No new dependency.
+  mandatory evidence classes requiring both an opaque reference and bounded
+  content (64 KiB per class, 256 KiB total) for an accept, byte-for-byte
+  candidate-manifest forwarding (the page embeds the pasted text instead of
+  JSON.parse/stringify re-encoding it), created/replayed/conflict outcomes, and
+  a by-candidate read that reports the Agent's `found`/`gap`; `stale` is derived
+  from one bounded history read when the Agent answers gap. The history page is
+  a summary page (decision facts, candidate key, `evidence_count`; no candidate
+  manifest or evidence content), so the 2 MiB Agent read bound is never hit by a
+  truncated page. The page shows the candidate manifest and, for each class, the
+  recorded reference and content; review reads and writes add no model/tool call.
+  No new dependency.
 - Added the same five M1 routes to the local host (`POST/GET
   /api/sessions/{id}/turns`, `GET /api/runs/{id}/events`, `POST
   /api/runs/{id}/stop`, `GET /api/runs/{id}`) as same-origin forwards, with a
