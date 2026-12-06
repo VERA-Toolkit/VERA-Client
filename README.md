@@ -561,7 +561,13 @@ The page has one review panel: the candidate manifest document, a reference
 field and a content field for each of the five evidence classes, a reason,
 Accept/Reject and the two reads. It renders the candidate manifest and, for every
 class, the recorded reference plus content; it never resolves a reference to a
-body, fetches one or invents one. Accept is disabled until the manifest is one
+body, fetches one or invents one. A decision read back as a summary (the history
+page or the stale branch's `latest`) is rendered from `evidence_count` and
+labelled as a summary: it never claims the decision recorded no evidence and does
+not show content the summary does not carry. Within a full record, one class's
+content is displayed once on the reference that carries it; the class's other
+references are shown as sharing that content, not as a class with no recorded
+content. Accept is disabled until the manifest is one
 JSON object and every one of the five classes has at least one reference and its
 content. The pasted manifest text is submitted verbatim (the page parses a copy
 only to display the task and candidate facts). A pending write operation id is
