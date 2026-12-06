@@ -8,7 +8,9 @@ The SQLite-backed client store, a local draft journal for new sessions (the
 Agent is contacted only when the first input is sent), a thin store-before-send
 layer for session inputs, the M1 turn/run seam (explicit turn start, SSE
 consumption with seq ordering and resynchronisation, Stop, and durable history
-reads), and a **local-development, loopback-only** local web host
+reads), the M3 human-review decision seam (candidate manifest plus five mandatory
+evidence reference classes, accept/reject, durable decision read-back), and a
+**local-development, loopback-only** local web host
 (`cmd/vera-client-host`) that serves one page and a same-origin JSON API on
 loopback. The host checks the actual loopback `Host`, requires a same-origin
 `Origin` on mutations, and pins the Agent instance id at startup; it still has
@@ -54,8 +56,9 @@ cached afterwards). `scripts/check.sh` runs gofmt, vet, test and build.
 
 - Root library package: the local client store, the thin send layer, the local
   draft journal, the M1 turn/run HTTP seam (`runwire.go`), the SSE event-stream
-  reader (`runstream.go`), and the session-directory and legacy
-  creation-journal extension used by the local host.
+  reader (`runstream.go`), the M3 review-decision HTTP seam
+  (`reviewwire.go`), and the session-directory and legacy creation-journal
+  extension used by the local host.
 - `cmd/vera-client-host/`: the development-only local web host.
 - `internal/hostapi/`: the page/API handler, session forwarding and local state
   merge.
@@ -178,6 +181,8 @@ go run ./cmd/vera-client-host --agent http://127.0.0.1:<agent-port> --listen 127
 | `POST /api/runs/{run_id}/stop` | One idempotent Stop request; reports stop-requested, stopped, already-finished or stop-unknown separately. |
 | `GET /api/runs/{run_id}` | One durable run state and its assistant messages; read-only. |
 | `GET /api/lookup?kind=session-input\|session-create&id=...` | Read-only original-identity lookup; it never creates, resends or repairs local state. |
+| `POST /api/review-decisions` | Record one human accept/reject decision bound to a candidate manifest. An accept requires at least one reference in each of the five mandatory evidence classes. Idempotent by `operation_id`; it never commits, pushes, deploys or publishes. |
+| `GET /api/review-decisions?task_id=...&manifest_sha256=...` | Read the newest decision bound to exactly that candidate (`found`/`gap`/`stale`), or without the digest the bounded decision history of the task (`listed`). Reads call no model, Router or tool. |
 
 The local API follows the session-input HTTP contract shape (branch fields named
 by `outcome`), not a private transport:
@@ -472,6 +477,88 @@ returns) and no Stop is sent.
   refresh the page reconnects from history/events and shows an incomplete run as
   unfinished/unknown instead of re-running it.
 
+## M3 human review decisions (#287)
+
+> **LOCAL DEVELOPMENT ONLY.** The review routes are forwarded by the same
+> loopback host. They add no listener, authentication, authorization lifecycle,
+> isolation or TLS.
+
+The review surface records one human accept/reject decision against a candidate.
+The Agent owns the candidate facts, the durable decision and the five-class gate;
+this module forwards and displays. It has no model, Router or tool adapter, and
+resolving an evidence reference to its content is not implemented here: the
+Agent returns references only, so the page shows the reference and states that
+content resolution is a later seam.
+
+### Write
+
+`POST /api/review-decisions` body:
+`{"operation_id":"<uuid>","candidate_manifest":<candidate manifest object>,"evidence":[{"kind":"...","ref":"..."}],"decision":"accept"|"reject","reason":"..."}`.
+
+- The candidate manifest document is forwarded byte for byte; the page does not
+  rewrite or hash it. The Agent canonicalises it and binds the hash by content.
+- A caller cannot supply an `actor`, a top-level `task_id`, a scope or a
+  decision time; unknown fields are refused (`400 invalid/invalid_json`). The
+  task id shown on screen is read from the manifest document.
+- `accept` requires at least one reference in each of the five mandatory
+  classes: `candidate_baseline_diff`, `precheck`, `verification`,
+  `unknown_cleanup_cost` and `limits_uncovered`. A missing class is
+  `400 invalid/missing_evidence_class` and nothing is forwarded; the Agent
+  re-checks the same rule. An unknown kind, an empty or oversized ref and a
+  duplicate ref are also refused locally.
+- `reject` requires a non-empty reason (`400 invalid/missing_reason`) and may
+  carry no evidence.
+- Outcomes: `201 created`, `200 replayed` (same identity and facts),
+  `409 conflict` with `refusal.code=conflict`/`reason=operation_mismatch`
+  (the identity already recorded different facts; no second decision), an Agent
+  domain refusal kept as `refused` with its status, and `502
+  unknown/agent-unreachable` when the exchange failed (never reported as zero
+  writes).
+- A stored decision binds `decision_id`, the candidate key (`manifest_sha256`
+  and the other content digests), the exact candidate manifest, the evidence
+  references, the actor fixed by the Agent and the Agent's decision time. No
+  commit, push, deploy or publication side effect exists.
+
+### Read
+
+`GET /api/review-decisions?task_id=...&manifest_sha256=...` reads the newest
+decision bound to exactly that candidate:
+
+- `200 found` — the decision bound to that candidate;
+- `200 gap` — no decision is bound to that candidate (a gap never carries an
+  older decision);
+- `200 stale` — the by-candidate read is a gap and the task has another
+  decision; the answer names the requested and recorded manifest digests and
+  returns the newest decision as `latest`, explicitly not binding the candidate
+  being reviewed. A failed history probe keeps the Agent's `gap`, never a
+  claimed `stale`.
+
+Without `manifest_sha256`, `GET /api/review-decisions?task_id=...&limit=...`
+returns `200 listed` with the bounded decision history (limit 1..100, newest
+first). A listed row is history, not a binding proof.
+
+### Page
+
+The page has one review panel: the candidate manifest document, the five
+evidence-class reference fields, a reason, Accept/Reject and the two reads. It
+renders the candidate manifest and the evidence references only; it never
+resolves a reference to a body and it states that resolution is a later seam.
+Accept is disabled until the manifest is one JSON object and every one of the
+five classes has at least one reference. A pending write operation id is kept in
+browser `localStorage` (`vera.client.pendingReview`) so a retry replays the
+same identity instead of recording a second decision.
+
+### Boundaries
+
+- The review routes are forwarded reads/writes: no model, Router or tool is on
+  either path, and the tests assert that only `/health` and
+  `/review-decisions` are reached.
+- This page is a review surface, not an acceptance or closeout: accepting records
+  the human verdict only. It does not claim product acceptance.
+- The `stale` label is derived from the Agent's own gap plus one bounded history
+  read; it is never inferred from a locally computed manifest hash. The Client
+  does not canonicalise or hash the candidate manifest.
+
 ## Thin send layer
 
 `Sender` sends one session input per operation identity to the local development
@@ -598,8 +685,9 @@ accepted.
 - **Route scope of this layer:** the send path uses `POST /sessions/{id}/inputs`,
   `POST /sessions/inputs` for a first input, and `GET /lookup`
   (`kind=session-input`). The local web host additionally uses the directory
-  routes `GET /sessions` and `GET /sessions/{id}`, and `GET /lookup` with
-  `kind=session-create` for legacy creation recovery. `POST /sessions` exists
+  routes `GET /sessions` and `GET /sessions/{id}`, `GET /lookup` with
+  `kind=session-create` for legacy creation recovery, and the M3 review routes
+  `POST`/`GET /review-decisions`. `POST /sessions` exists
   only for the legacy creation journal and is not called by the local create
   route any more. `GET /health` is the startup handshake and the local health
   probe. No other route is implemented.
