@@ -105,6 +105,35 @@
   .assistant.pending { color: var(--muted); font-style: italic; }
   #run-controls { margin-block-start: var(--space); }
   code { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; }
+  fieldset {
+    margin: 0 0 var(--space);
+    padding: 0.75rem;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+  }
+  legend { font-weight: 600; padding-inline: 0.25rem; }
+  .review-class { margin-block-end: var(--space); }
+  .review-class textarea { min-height: 3.5rem; }
+  .document {
+    margin: 0.5rem 0 var(--space);
+    padding: 0.6rem;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: #fbfbf9;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font: 0.8rem/1.45 ui-monospace, "Cascadia Mono", Consolas, monospace;
+    max-height: 18rem;
+    overflow: auto;
+  }
+  .record {
+    border-block-start: 1px solid var(--line);
+    margin-block-start: var(--space);
+    padding-block-start: var(--space);
+  }
+  .record:first-child { border-block-start: 0; margin-block-start: 0; padding-block-start: 0; }
+  .evidence-list { margin: 0.25rem 0 var(--space); }
+  .stale-note { color: var(--warn-ink); font-weight: 600; }
 </style>
 </head>
 <body>
@@ -115,7 +144,7 @@
 <main>
   <section class="panel" aria-labelledby="health-heading">
     <h2 id="health-heading">Host health</h2>
-    <p class="hint">Read-only status of this local host and the Agent development host. Health, history and stream reads add zero model/tool calls. The counters are the Agent's own totals: a turn in this batch explicitly runs the Agent's development fake model, so its model counter may grow, while no real provider or tool is called.</p>
+    <p class="hint">Read-only status of this local host and the Agent development host. Health, history, stream and human-review reads add zero model/tool calls. The counters are the Agent's own totals: a turn in this batch explicitly runs the Agent's development fake model, so its model counter may grow, while no real provider or tool is called.</p>
     <button id="health-check" class="secondary" type="button">Check health</button>
     <p id="health-state" class="state" role="status" aria-live="polite">Health not checked yet.</p>
   </section>
@@ -167,13 +196,64 @@
     </div>
     <button id="retry-turn" type="button" class="secondary" hidden>Retry turn start</button>
   </section>
+
+  <section class="panel" aria-labelledby="review-heading">
+    <h2 id="review-heading">Human review (M3)</h2>
+    <p class="hint">This surface records one human accept or reject decision against a candidate manifest on the Agent host. The Agent is the authority: it fixes the actor and the decision time, binds the canonical candidate manifest, and refuses an accept that is missing any of the five mandatory evidence classes. Accepting records a decision only — it does not commit, push, deploy or publish. Review reads and writes add zero model/tool calls.</p>
+    <p class="hint">The page displays the candidate manifest document and the evidence references. An evidence reference is an opaque identifier or digest, never the evidence body: this page shows the reference only and states that resolving a reference to content is a later seam. It never prints content it does not have.</p>
+    <p id="review-state" class="state" role="status" aria-live="polite">No review packet loaded.</p>
+    <label for="review-manifest">Candidate manifest (the candidate document under review)</label>
+    <textarea id="review-manifest" rows="6" aria-describedby="review-manifest-hint"></textarea>
+    <p id="review-manifest-hint" class="hint">Paste the candidate manifest JSON document. The document is forwarded to the Agent unchanged; this page does not rewrite, canonicalise or hash it.</p>
+    <p id="review-summary" class="state" role="status" aria-live="polite">No candidate manifest parsed yet.</p>
+    <label for="review-manifest-sha">Candidate manifest SHA-256 (optional)</label>
+    <input id="review-manifest-sha" type="text" autocomplete="off" spellcheck="false" aria-describedby="review-manifest-sha-hint">
+    <p id="review-manifest-sha-hint" class="hint">Used only to read one existing decision back by candidate. A decision recorded from this page fills it with the Agent's canonical hash. A changed candidate then reads as gap or stale, never as the old acceptance.</p>
+    <fieldset>
+      <legend>Five mandatory evidence classes (references only)</legend>
+      <p id="review-missing" class="state" role="status" aria-live="polite"></p>
+      <div class="review-class">
+        <label for="review-evidence-candidate_baseline_diff">Candidate / baseline / diff</label>
+        <textarea id="review-evidence-candidate_baseline_diff" data-evidence-kind="candidate_baseline_diff" rows="2" placeholder="one opaque reference per line"></textarea>
+      </div>
+      <div class="review-class">
+        <label for="review-evidence-precheck">Precheck (mechanical + semantic)</label>
+        <textarea id="review-evidence-precheck" data-evidence-kind="precheck" rows="2" placeholder="one opaque reference per line"></textarea>
+      </div>
+      <div class="review-class">
+        <label for="review-evidence-verification">Step-by-step verification</label>
+        <textarea id="review-evidence-verification" data-evidence-kind="verification" rows="2" placeholder="one opaque reference per line"></textarea>
+      </div>
+      <div class="review-class">
+        <label for="review-evidence-unknown_cleanup_cost">Unknown / cleanup / cost</label>
+        <textarea id="review-evidence-unknown_cleanup_cost" data-evidence-kind="unknown_cleanup_cost" rows="2" placeholder="one opaque reference per line"></textarea>
+      </div>
+      <div class="review-class">
+        <label for="review-evidence-limits_uncovered">Limits / uncovered</label>
+        <textarea id="review-evidence-limits_uncovered" data-evidence-kind="limits_uncovered" rows="2" placeholder="one opaque reference per line"></textarea>
+      </div>
+    </fieldset>
+    <label for="review-reason">Reason</label>
+    <textarea id="review-reason" rows="2" aria-describedby="review-reason-hint"></textarea>
+    <p id="review-reason-hint" class="hint">A rejection requires a reason. An acceptance may carry one.</p>
+    <p>
+      <button id="review-accept" type="button" disabled>Accept candidate</button>
+      <button id="review-reject" type="button" class="secondary">Reject candidate</button>
+    </p>
+    <p>
+      <button id="review-read" type="button" class="secondary">Read decision for this candidate</button>
+      <button id="review-history" type="button" class="secondary">Read decision history</button>
+    </p>
+    <div id="review-record" aria-label="Human review decision" aria-live="polite"></div>
+  </section>
 </main>
 <script>
 const KEYS = {
   selected: "vera.client.selected",
   pendingCreate: "vera.client.pendingCreate",
   pendingInput: "vera.client.pendingInput",
-  pendingTurn: "vera.client.pendingTurn"
+  pendingTurn: "vera.client.pendingTurn",
+  review: "vera.client.pendingReview"
 };
 const byId = (id) => document.getElementById(id);
 let selected = localStorage.getItem(KEYS.selected) || "";
@@ -741,6 +821,277 @@ async function stopRun() {
     byId("stop").disabled = false;
   }
 }
+// ---- Human review surface (#287) ----
+// The page displays the candidate manifest document and the evidence
+// references supplied for review. An evidence reference is an opaque kind+ref;
+// resolving it to content is a later seam and this page never pretends to have
+// that content. The Agent is the authority for the five-class accept gate, the
+// actor and the decision time; this page mirrors the gate so an unacceptable
+// candidate cannot be submitted from here.
+const REVIEW_EVIDENCE_CLASSES = [
+  { kind: "candidate_baseline_diff", label: "Candidate / baseline / diff" },
+  { kind: "precheck", label: "Precheck (mechanical + semantic)" },
+  { kind: "verification", label: "Step-by-step verification" },
+  { kind: "unknown_cleanup_cost", label: "Unknown / cleanup / cost" },
+  { kind: "limits_uncovered", label: "Limits / uncovered" }
+];
+const REVIEW_EVIDENCE_NOTE = "The Agent returns evidence references only (kind + ref). Resolving a reference to its content is a later seam; this page displays the reference and never prints a body it does not have.";
+function reviewManifestObject() {
+  const text = byId("review-manifest").value.trim();
+  if (!text) return null;
+  try {
+    const value = JSON.parse(text);
+    return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+  } catch { return null; }
+}
+function reviewTaskID() {
+  const manifest = reviewManifestObject();
+  const taskID = manifest && typeof manifest.task_id === "string" ? manifest.task_id.trim() : "";
+  return taskID;
+}
+function reviewEvidenceRefs() {
+  const refs = [];
+  for (const cls of REVIEW_EVIDENCE_CLASSES) {
+    const input = byId("review-evidence-" + cls.kind);
+    if (!input) continue;
+    for (const line of input.value.split("\n")) {
+      const ref = line.trim();
+      if (ref) refs.push({ kind: cls.kind, ref: ref });
+    }
+  }
+  return refs;
+}
+function reviewMissingClasses() {
+  const present = new Set(reviewEvidenceRefs().map((item) => item.kind));
+  return REVIEW_EVIDENCE_CLASSES.filter((cls) => !present.has(cls.kind));
+}
+function renderReviewGate() {
+  const text = byId("review-manifest").value.trim();
+  const manifest = reviewManifestObject();
+  const missing = reviewMissingClasses();
+  byId("review-accept").disabled = !manifest || missing.length > 0;
+  if (!text) {
+    byId("review-summary").textContent = "No candidate manifest parsed yet.";
+  } else if (!manifest) {
+    byId("review-summary").textContent = "Candidate manifest is not one JSON object; nothing can be accepted.";
+  } else {
+    const parts = [];
+    if (manifest.task_id) parts.push("task " + manifest.task_id);
+    if (manifest.schema_version !== undefined) parts.push("schema " + manifest.schema_version);
+    if (manifest.repo_ref) parts.push("repo " + manifest.repo_ref);
+    if (manifest.baseline_commit) parts.push("baseline " + manifest.baseline_commit);
+    if (manifest.diff_sha256) parts.push("diff " + manifest.diff_sha256);
+    parts.push("evidence references " + reviewEvidenceRefs().length);
+    byId("review-summary").textContent = "Candidate manifest: " + parts.join(" · ") + ".";
+  }
+  if (missing.length) {
+    byId("review-missing").textContent = "Missing evidence class(es): " + missing.map((cls) => cls.label).join(", ") + ". Accept is unavailable until every mandatory class has at least one reference.";
+  } else {
+    byId("review-missing").textContent = "All five mandatory evidence classes have at least one reference. Accept is available.";
+  }
+}
+function reviewField(label, value) {
+  const line = document.createElement("p");
+  line.className = "meta";
+  line.textContent = label + ": " + value;
+  return line;
+}
+function renderReviewDecision(decision, suffix, stale) {
+  const container = byId("review-record");
+  container.replaceChildren();
+  const article = document.createElement("article");
+  article.className = "record";
+  const heading = document.createElement("h3");
+  heading.textContent = "Recorded human decision" + (suffix ? " (" + suffix + ")" : "");
+  article.append(heading);
+  if (stale) {
+    const note = document.createElement("p");
+    note.className = "stale-note";
+    note.textContent = stale;
+    article.append(note);
+  }
+  const candidate = decision.candidate || {};
+  article.append(reviewField("decision", (decision.decision || "unknown") + " · " + (decision.actor || "unknown actor") + " · " + (decision.decided_at || "unknown time")));
+  article.append(reviewField("decision id", decision.decision_id || "unknown"));
+  article.append(reviewField("operation", decision.operation_id || "unknown"));
+  article.append(reviewField("candidate task", candidate.task_id || "unknown"));
+  article.append(reviewField("baseline commit", candidate.baseline_commit || "unknown"));
+  article.append(reviewField("repo", candidate.repo_ref || "unknown"));
+  article.append(reviewField("diff sha256", candidate.diff_sha256 || "unknown"));
+  article.append(reviewField("manifest sha256", candidate.manifest_sha256 || "unknown"));
+  if (decision.reason) article.append(reviewField("reason", decision.reason));
+  const evidence = Array.isArray(decision.evidence) ? decision.evidence : [];
+  const evidenceHeading = document.createElement("h3");
+  evidenceHeading.textContent = "Evidence references (" + evidence.length + ")";
+  article.append(evidenceHeading);
+  if (evidence.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "state";
+    empty.textContent = "No evidence reference was recorded with this decision.";
+    article.append(empty);
+  } else {
+    const list = document.createElement("ul");
+    list.className = "evidence-list";
+    for (const ref of evidence) addLine(list, (ref.kind || "unknown class") + " · " + (ref.ref || "no reference"));
+    article.append(list);
+  }
+  const evidenceNote = document.createElement("p");
+  evidenceNote.className = "hint";
+  evidenceNote.textContent = REVIEW_EVIDENCE_NOTE;
+  article.append(evidenceNote);
+  const manifestHeading = document.createElement("h3");
+  manifestHeading.textContent = "Candidate manifest stored by the Agent";
+  article.append(manifestHeading);
+  const doc = document.createElement("pre");
+  doc.className = "document";
+  try {
+    doc.textContent = JSON.stringify(decision.candidate_manifest, null, 2);
+  } catch {
+    doc.textContent = String(decision.candidate_manifest || "");
+  }
+  article.append(doc);
+  container.append(article);
+}
+function renderReviewHistory(decisions) {
+  const container = byId("review-record");
+  container.replaceChildren();
+  const heading = document.createElement("h3");
+  heading.textContent = "Decision history (" + decisions.length + ", newest first)";
+  container.append(heading);
+  if (decisions.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "state";
+    empty.textContent = "No decision has been recorded for this task yet.";
+    container.append(empty);
+    return;
+  }
+  for (const decision of decisions) {
+    const article = document.createElement("article");
+    article.className = "record";
+    const candidate = decision.candidate || {};
+    const meta = document.createElement("p");
+    meta.className = "meta";
+    meta.textContent = (decision.decision || "unknown") + " · " + (decision.actor || "unknown actor") + " · " + (decision.decided_at || "unknown time") + " · decision " + (decision.decision_id || "?");
+    article.append(meta);
+    article.append(reviewField("candidate manifest sha256", candidate.manifest_sha256 || "unknown"));
+    article.append(reviewField("evidence references", String(Array.isArray(decision.evidence) ? decision.evidence.length : 0)));
+    container.append(article);
+  }
+  const note = document.createElement("p");
+  note.className = "hint";
+  note.textContent = "History is read-only and is not a binding proof: only the by-candidate read says whether a decision is bound to the candidate being reviewed. " + REVIEW_EVIDENCE_NOTE;
+  container.append(note);
+}
+async function submitReview(decision) {
+  const manifest = reviewManifestObject();
+  if (!manifest) { byId("review-state").textContent = "Load one candidate manifest JSON object before deciding."; return; }
+  const taskID = reviewTaskID();
+  if (!taskID) { byId("review-state").textContent = "The candidate manifest names no task_id."; return; }
+  const evidence = reviewEvidenceRefs();
+  const missing = reviewMissingClasses();
+  if (decision === "accept" && missing.length) {
+    byId("review-state").textContent = "Accept unavailable: missing " + missing.map((cls) => cls.label).join(", ") + ".";
+    return;
+  }
+  const reason = byId("review-reason").value.trim();
+  if (decision === "reject" && !reason) {
+    byId("review-state").textContent = "A rejection requires a reason.";
+    byId("review-reason").focus();
+    return;
+  }
+  let pending = readJSON(KEYS.review);
+  if (!pending || pending.task_id !== taskID || pending.decision !== decision) {
+    pending = { operation_id: newOperationId(), task_id: taskID, decision: decision };
+    writeJSON(KEYS.review, pending);
+  }
+  byId("review-accept").disabled = true;
+  byId("review-reject").disabled = true;
+  byId("review-state").textContent = "Recording " + decision + " for task " + taskID + " with operation " + pending.operation_id + "…";
+  try {
+    const { status, body } = await api("/api/review-decisions", { method: "POST", body: JSON.stringify({ operation_id: pending.operation_id, candidate_manifest: manifest, evidence: evidence, decision: decision, reason: reason }) });
+    if (body.outcome === "created" || body.outcome === "replayed") {
+      writeJSON(KEYS.review, null);
+      const recorded = body.decision || {};
+      const sha = recorded.candidate && recorded.candidate.manifest_sha256 ? recorded.candidate.manifest_sha256 : "";
+      if (sha) byId("review-manifest-sha").value = sha;
+      byId("review-state").textContent = "Decision " + body.outcome + " (status " + status + "): the Agent recorded " + (recorded.decision || decision) + " for candidate " + (sha ? sha.slice(0, 12) + "…" : "unknown") + ". No commit, push, deploy or publication happened.";
+      renderReviewDecision(recorded, body.outcome, "");
+      return;
+    }
+    if (body.outcome === "conflict") {
+      writeJSON(KEYS.review, null);
+      byId("review-state").textContent = "Conflict (" + refusalText(body.refusal) + "): this operation id already recorded a different decision. No second decision was written; read the history to see the recorded one.";
+      return;
+    }
+    if (body.outcome === "refused") {
+      writeJSON(KEYS.review, null);
+      byId("review-state").textContent = "Decision refused: " + refusalText(body.refusal) + ". A corrected decision may use a new operation id.";
+      return;
+    }
+    if (body.outcome === "unknown") {
+      byId("review-state").textContent = "Outcome unknown (" + (body.stage || "agent-unreachable") + "). The decision may or may not have been recorded. Retry the same operation id — never create a second decision.";
+      return;
+    }
+    byId("review-state").textContent = "Decision returned " + (body.outcome || "an unreadable answer") + " (status " + status + ").";
+  } catch (error) {
+    byId("review-state").textContent = "Request failed before a state was read: " + error.message + ". Retry the same operation id once the host is reachable.";
+  } finally {
+    renderReviewGate();
+    byId("review-reject").disabled = false;
+  }
+}
+async function readReviewDecision() {
+  const taskID = reviewTaskID();
+  if (!taskID) { byId("review-state").textContent = "Load a candidate manifest naming task_id before reading a decision."; return; }
+  const sha = byId("review-manifest-sha").value.trim();
+  if (!/^[0-9a-f]{64}$/.test(sha)) { byId("review-state").textContent = "Enter the candidate manifest SHA-256 (64 lowercase hex digits) to read one candidate's decision."; return; }
+  byId("review-state").textContent = "Reading the decision bound to candidate " + sha.slice(0, 12) + "… for task " + taskID + ".";
+  try {
+    const { status, body } = await api("/api/review-decisions?task_id=" + encodeURIComponent(taskID) + "&manifest_sha256=" + encodeURIComponent(sha));
+    if (body.outcome === "found") {
+      renderReviewDecision(body.decision || {}, "found", "");
+      byId("review-state").textContent = "Found: this decision is bound to exactly the candidate manifest " + sha + ".";
+      return;
+    }
+    if (body.outcome === "stale") {
+      const stale = body.stale || {};
+      const latest = body.latest || {};
+      const recordedSHA = stale.recorded_manifest_sha256 || (latest.candidate && latest.candidate.manifest_sha256) || "unknown";
+      renderReviewDecision(latest, "stale", "Stale: the newest decision for this task is bound to a different candidate manifest (" + recordedSHA + "). It does not bind the candidate being reviewed, and this page does not show it as the current acceptance.");
+      byId("review-state").textContent = "Stale (" + (stale.reason || "candidate_changed") + "): the recorded decision does not bind candidate " + sha + ". A new decision is required for the changed candidate; nothing was generated.";
+      return;
+    }
+    if (body.outcome === "gap") {
+      byId("review-record").replaceChildren();
+      byId("review-state").textContent = "Gap: no decision is bound to candidate " + sha + ". A gap never proves the candidate was never decided under another version.";
+      return;
+    }
+    if (body.outcome === "refused") { byId("review-state").textContent = "Read refused: " + refusalText(body.refusal) + "."; return; }
+    if (body.outcome === "unknown") { byId("review-state").textContent = "Read outcome unknown (" + (body.stage || "agent-unreachable") + ")."; return; }
+    byId("review-state").textContent = "Read returned " + (body.outcome || "an unreadable answer") + " (status " + status + ").";
+  } catch (error) {
+    byId("review-state").textContent = "Read failed: " + error.message;
+  }
+}
+async function readReviewHistory() {
+  const taskID = reviewTaskID();
+  if (!taskID) { byId("review-state").textContent = "Load a candidate manifest naming task_id before reading the decision history."; return; }
+  byId("review-state").textContent = "Reading the decision history for task " + taskID + ".";
+  try {
+    const { status, body } = await api("/api/review-decisions?task_id=" + encodeURIComponent(taskID));
+    if (body.outcome === "listed") {
+      const decisions = Array.isArray(body.decisions) ? body.decisions : [];
+      renderReviewHistory(decisions);
+      byId("review-state").textContent = "History listed: " + decisions.length + " decision(s) for task " + taskID + ". A listed row is history, not a binding proof for the candidate under review.";
+      return;
+    }
+    if (body.outcome === "refused") { byId("review-state").textContent = "History refused: " + refusalText(body.refusal) + "."; return; }
+    if (body.outcome === "unknown") { byId("review-state").textContent = "History outcome unknown (" + (body.stage || "agent-unreachable") + ")."; return; }
+    byId("review-state").textContent = "History returned " + (body.outcome || "an unreadable answer") + " (status " + status + ").";
+  } catch (error) {
+    byId("review-state").textContent = "History read failed: " + error.message;
+  }
+}
 (async function init() {
   byId("create").addEventListener("click", createSession);
   byId("refresh").addEventListener("click", loadList);
@@ -748,6 +1099,18 @@ async function stopRun() {
   byId("send-form").addEventListener("submit", sendInput);
   byId("stop").addEventListener("click", stopRun);
   byId("retry-turn").addEventListener("click", retryTurn);
+  byId("review-manifest").addEventListener("input", renderReviewGate);
+  for (const cls of REVIEW_EVIDENCE_CLASSES) {
+    const input = byId("review-evidence-" + cls.kind);
+    if (input) input.addEventListener("input", renderReviewGate);
+  }
+  byId("review-accept").addEventListener("click", () => submitReview("accept"));
+  byId("review-reject").addEventListener("click", () => submitReview("reject"));
+  byId("review-read").addEventListener("click", readReviewDecision);
+  byId("review-history").addEventListener("click", readReviewHistory);
+  const pendingReview = readJSON(KEYS.review);
+  if (pendingReview) byId("review-state").textContent = "Unrecorded review operation " + pendingReview.operation_id + " for task " + pendingReview.task_id + " (" + pendingReview.decision + ") is retained. Submitting the same decision again replays that operation id.";
+  renderReviewGate();
   const pendingCreate = localStorage.getItem(KEYS.pendingCreate);
   if (pendingCreate) byId("create-state").textContent = "Pending draft operation " + pendingCreate + " is retained. Press New session draft to replay the same local id.";
   const pending = readPendingInput();

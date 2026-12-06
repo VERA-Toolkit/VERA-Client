@@ -58,6 +58,14 @@
   Stop with stop-requested/stopped/already-finished/stop-unknown kept apart, and
   bounded run/history reads. No new dependency, no model/tool/Router code and no
   WS/WSS.
+- Added the M3 human-review decision seam (#287): `POST /review-decisions` and
+  `GET /review-decisions` forwarding on the loopback host, with the five
+  mandatory evidence reference classes required for an accept, byte-for-byte
+  candidate-manifest forwarding, created/replayed/conflict outcomes, and a
+  by-candidate read that reports `gap` or `stale` instead of an older
+  acceptance. The page shows the candidate manifest and opaque evidence refs
+  only — resolving a ref to its content is a later seam — and review reads and
+  writes add no model/tool call. No new dependency.
 - Added the same five M1 routes to the local host (`POST/GET
   /api/sessions/{id}/turns`, `GET /api/runs/{id}/events`, `POST
   /api/runs/{id}/stop`, `GET /api/runs/{id}`) as same-origin forwards, with a
