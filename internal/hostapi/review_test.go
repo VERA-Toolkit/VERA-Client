@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	client "github.com/VERA-Toolkit/VERA-Client"
 )
 
 const (
@@ -123,12 +125,17 @@ func reviewTestManifest(taskID string) map[string]any {
 	}
 }
 
-// reviewEvidenceForClasses returns the first count mandatory classes as refs.
+// reviewEvidenceForClasses returns the first count mandatory classes as
+// reference plus content packets.
 func reviewEvidenceForClasses(count int) []map[string]any {
 	kinds := []string{"candidate_baseline_diff", "precheck", "verification", "unknown_cleanup_cost", "limits_uncovered"}
 	out := make([]map[string]any, 0, count)
 	for i := 0; i < count && i < len(kinds); i++ {
-		out = append(out, map[string]any{"kind": kinds[i], "ref": "ref:" + kinds[i]})
+		out = append(out, map[string]any{
+			"kind":    kinds[i],
+			"ref":     "ref:" + kinds[i],
+			"content": "evidence content for " + kinds[i],
+		})
 	}
 	return out
 }
@@ -141,6 +148,29 @@ func reviewTestPacket(taskID, decision string, classes int) map[string]any {
 		"evidence":           reviewEvidenceForClasses(classes),
 		"decision":           decision,
 		"reason":             "reviewed the five mandatory evidence classes",
+	}
+}
+
+// reviewTestSummary is one history-page summary row.
+func reviewTestSummary(taskID, manifestSHA, decision string) map[string]any {
+	return map[string]any{
+		"schema_version": 1,
+		"decision_id":    "decision-1",
+		"operation_id":   "review-op-1",
+		"candidate": map[string]any{
+			"task_id":          taskID,
+			"baseline_commit":  "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+			"repo_ref":         "vera-agent",
+			"write_set_digest": "sha256:ababababababababababababababababababababababababababababababababab",
+			"diff_sha256":      reviewTestOtherSHA,
+			"manifest_sha256":  manifestSHA,
+		},
+		"evidence_count": 5,
+		"decision":       decision,
+		"reason":         "reviewed",
+		"actor":          "dev:local",
+		"decided_at":     "2026-01-01T00:00:00Z",
+		"record_sha256":  "sha256:ee",
 	}
 }
 
@@ -226,6 +256,9 @@ func TestReviewCreateForwardsPacketAndShowsCreated(t *testing.T) {
 	if len(evidence) != 5 {
 		t.Fatalf("evidence refs = %d, want 5", len(evidence))
 	}
+	if first, _ := evidence[0].(map[string]any); first == nil || first["content"] == "" {
+		t.Fatalf("decision evidence carries no content: %v", evidence)
+	}
 
 	// The forwarded body carries exactly the Agent-accepted fields: no actor, no
 	// task id and no decision time supplied by the browser.
@@ -242,6 +275,13 @@ func TestReviewCreateForwardsPacketAndShowsCreated(t *testing.T) {
 	manifest, _ := forwarded["candidate_manifest"].(map[string]any)
 	if manifest == nil || manifest["task_id"] != "task-1" || manifest["baseline_commit"] == "" {
 		t.Fatalf("forwarded candidate manifest = %v", forwarded["candidate_manifest"])
+	}
+	forwardedEvidence, _ := forwarded["evidence"].([]any)
+	if len(forwardedEvidence) != 5 {
+		t.Fatalf("forwarded evidence = %v, want 5 classes", forwarded["evidence"])
+	}
+	if first, _ := forwardedEvidence[0].(map[string]any); first == nil || first["content"] == "" {
+		t.Fatalf("forwarded evidence carries no content: %v", forwardedEvidence)
 	}
 
 	requests := agent.businessRequests()
@@ -277,6 +317,20 @@ func TestReviewAcceptRequiresFiveEvidenceClassesAndRejectReason(t *testing.T) {
 	}
 
 	refused(reviewTestPacket("task-1", "accept", 4), "missing_evidence_class")
+
+	noContent := reviewTestPacket("task-1", "accept", 5)
+	refsOnly := make([]map[string]any, 0, 5)
+	for _, item := range reviewEvidenceForClasses(5) {
+		refsOnly = append(refsOnly, map[string]any{"kind": item["kind"], "ref": item["ref"]})
+	}
+	noContent["evidence"] = refsOnly
+	refused(noContent, "missing_evidence_content")
+
+	overContent := reviewTestPacket("task-1", "accept", 5)
+	evidence := reviewEvidenceForClasses(5)
+	evidence[1]["content"] = strings.Repeat("x", client.MaxReviewEvidenceContentBytes+1)
+	overContent["evidence"] = evidence
+	refused(overContent, "invalid_evidence_content")
 
 	unknownKind := reviewTestPacket("task-1", "accept", 5)
 	unknownKind["evidence"] = append(reviewEvidenceForClasses(4), map[string]any{"kind": "evidence_body", "ref": "body:1"})
@@ -379,12 +433,12 @@ func TestReviewReadFoundGapStaleAndList(t *testing.T) {
 				return http.StatusOK, reviewListBody(t, taskID, []map[string]any{})
 			case "stale":
 				return http.StatusOK, reviewListBody(t, taskID, []map[string]any{
-					reviewTestDecision(taskID, reviewTestOtherSHA, "accept"),
+					reviewTestSummary(taskID, reviewTestOtherSHA, "accept"),
 				})
 			default:
 				return http.StatusOK, reviewListBody(t, taskID, []map[string]any{
-					reviewTestDecision(taskID, reviewTestManifestSHA, "accept"),
-					reviewTestDecision(taskID, reviewTestOtherSHA, "reject"),
+					reviewTestSummary(taskID, reviewTestManifestSHA, "accept"),
+					reviewTestSummary(taskID, reviewTestOtherSHA, "reject"),
 				})
 			}
 		}
@@ -445,6 +499,16 @@ func TestReviewReadFoundGapStaleAndList(t *testing.T) {
 	if len(decisions) != 2 {
 		t.Fatalf("decisions = %d, want 2", len(decisions))
 	}
+	row, _ := decisions[0].(map[string]any)
+	if _, ok := row["candidate_manifest"]; ok {
+		t.Fatalf("history row carries the full candidate manifest: %v", row)
+	}
+	if _, ok := row["evidence"]; ok {
+		t.Fatalf("history row carries the evidence content: %v", row)
+	}
+	if row["evidence_count"] != float64(5) {
+		t.Fatalf("history row evidence_count = %v; want 5", row["evidence_count"])
+	}
 }
 
 func TestReviewReadValidationAndAgentRefusals(t *testing.T) {
@@ -485,6 +549,38 @@ func TestReviewReadValidationAndAgentRefusals(t *testing.T) {
 	}
 }
 
+// TestReviewLocalBodyAndManifestBounds pins the local review body bound: a
+// packet over the shared 2 MiB body bound is refused during decode, and a
+// manifest over the 1 MiB domain bound is refused after decode, before any
+// Agent request.
+func TestReviewLocalBodyAndManifestBounds(t *testing.T) {
+	agent := newReviewFakeAgent(t)
+	agent.create = func(body []byte) (int, string) {
+		return http.StatusCreated, reviewWriteBody(t, "created", reviewTestDecision("task-1", reviewTestManifestSHA, "accept"))
+	}
+	srv := newHost(t, newTestKV(), agent.srv.URL)
+
+	overContent := reviewTestPacket("task-1", "accept", 5)
+	evidence := reviewEvidenceForClasses(5)
+	evidence[0]["content"] = strings.Repeat("x", client.MaxReviewRequestBytes)
+	overContent["evidence"] = evidence
+	status, body := call(t, srv, http.MethodPost, "/api/review-decisions", overContent)
+	if status != http.StatusBadRequest {
+		t.Fatalf("over-bound body status = %d, want 400 (%+v)", status, body)
+	}
+
+	overManifest := reviewTestPacket("task-1", "accept", 5)
+	overManifest["candidate_manifest"] = strings.Repeat(" ", client.MaxReviewManifestBytes+1)
+	status, body = call(t, srv, http.MethodPost, "/api/review-decisions", overManifest)
+	if status != http.StatusBadRequest {
+		t.Fatalf("over-bound manifest status = %d, want 400 (%+v)", status, body)
+	}
+
+	if got := len(agent.businessRequests()); got != 0 {
+		t.Fatalf("business requests = %d; an unsendable packet must be refused locally", got)
+	}
+}
+
 func TestReviewRoutesCallNoModelOrTool(t *testing.T) {
 	agent := newReviewFakeAgent(t)
 	agent.create = func(body []byte) (int, string) {
@@ -492,7 +588,7 @@ func TestReviewRoutesCallNoModelOrTool(t *testing.T) {
 	}
 	agent.read = func(taskID, manifestSHA, limit string) (int, string) {
 		if manifestSHA == "" {
-			return http.StatusOK, reviewListBody(t, taskID, []map[string]any{reviewTestDecision(taskID, reviewTestManifestSHA, "accept")})
+			return http.StatusOK, reviewListBody(t, taskID, []map[string]any{reviewTestSummary(taskID, reviewTestManifestSHA, "accept")})
 		}
 		return http.StatusOK, reviewFoundBody(t, reviewTestDecision(taskID, manifestSHA, "accept"))
 	}
@@ -542,20 +638,52 @@ func TestReviewPageShowsFiveClassesAndGating(t *testing.T) {
 		"id=\"review-evidence-verification\"",
 		"id=\"review-evidence-unknown_cleanup_cost\"",
 		"id=\"review-evidence-limits_uncovered\"",
+		"id=\"review-evidence-content-candidate_baseline_diff\"",
+		"id=\"review-evidence-content-precheck\"",
+		"id=\"review-evidence-content-verification\"",
+		"id=\"review-evidence-content-unknown_cleanup_cost\"",
+		"id=\"review-evidence-content-limits_uncovered\"",
 		"id=\"review-accept\"",
 		"id=\"review-reject\"",
 		"id=\"review-read\"",
 		"id=\"review-history\"",
 		"id=\"review-missing\"",
 		"/api/review-decisions",
-		"Missing evidence class(es)",
+		"Incomplete evidence class(es)",
 		"Accept is unavailable until every mandatory class",
-		"references only",
-		"later seam",
+		"reference + content",
+		"without re-encoding it",
+		"evidence content for this class",
 	} {
 		if !strings.Contains(page, needle) {
 			t.Fatalf("page does not contain %q", needle)
 		}
+	}
+}
+
+// TestReviewGapKeepsGapWhenHistoryProbeFails pins the stale boundary: stale is
+// derived only from a successful bounded history read. A failed probe keeps the
+// Agent's own gap answer and never claims stale.
+func TestReviewGapKeepsGapWhenHistoryProbeFails(t *testing.T) {
+	agent := newReviewFakeAgent(t)
+	agent.read = func(taskID, manifestSHA, limit string) (int, string) {
+		if manifestSHA != "" {
+			return http.StatusOK, reviewGapBody
+		}
+		return http.StatusServiceUnavailable, "{\"outcome\":\"unknown\",\"stage\":\"storage\"}"
+	}
+	srv := newHost(t, newTestKV(), agent.srv.URL)
+
+	status, body := call(t, srv, http.MethodGet, "/api/review-decisions?task_id=task-1&manifest_sha256="+reviewTestManifestSHA, nil)
+	if status != http.StatusOK || body["outcome"] != "gap" {
+		t.Fatalf("status/outcome = %d/%v; want 200/gap when the history probe fails", status, body["outcome"])
+	}
+	requests := agent.businessRequests()
+	if len(requests) != 2 {
+		t.Fatalf("business requests = %d; want the by-candidate read plus one history probe", len(requests))
+	}
+	if got := requests[1].query.Get("limit"); got != "1" {
+		t.Fatalf("history probe limit = %q; want 1", got)
 	}
 }
 

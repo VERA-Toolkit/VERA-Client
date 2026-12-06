@@ -64,8 +64,12 @@ const (
 	maxHostRedirects = 10
 )
 
-// maxResponseBytes bounds one response body read.
-const maxResponseBytes = 1 << 20
+// maxResponseBytes bounds one response body read. It is the shared review
+// response bound: the by-candidate review answer returns the full record (a
+// 1 MiB candidate manifest plus 256 KiB of evidence content plus the envelope),
+// so the review seam needs more than the ordinary 1 MiB API answer. Every other
+// route stays far below it.
+const maxResponseBytes = MaxReviewResponseBytes
 
 // ErrAgentInstanceUnpinned means no Agent instance id has been fixed yet, so no
 // business request may be sent. The local host turns it into a fail-closed

@@ -114,6 +114,7 @@
   legend { font-weight: 600; padding-inline: 0.25rem; }
   .review-class { margin-block-end: var(--space); }
   .review-class textarea { min-height: 3.5rem; }
+  .review-class textarea.review-content { min-height: 5rem; font-size: 0.85rem; }
   .document {
     margin: 0.5rem 0 var(--space);
     padding: 0.6rem;
@@ -199,38 +200,44 @@
 
   <section class="panel" aria-labelledby="review-heading">
     <h2 id="review-heading">Human review (M3)</h2>
-    <p class="hint">This surface records one human accept or reject decision against a candidate manifest on the Agent host. The Agent is the authority: it fixes the actor and the decision time, binds the canonical candidate manifest, and refuses an accept that is missing any of the five mandatory evidence classes. Accepting records a decision only — it does not commit, push, deploy or publish. Review reads and writes add zero model/tool calls.</p>
-    <p class="hint">The page displays the candidate manifest document and the evidence references. An evidence reference is an opaque identifier or digest, never the evidence body: this page shows the reference only and states that resolving a reference to content is a later seam. It never prints content it does not have.</p>
+    <p class="hint">This surface records one human accept or reject decision against a candidate manifest on the Agent host. The Agent is the authority: it fixes the actor and the decision time, binds the canonical candidate manifest, and refuses an accept that is missing any of the five mandatory evidence classes or the readable content of one of them. Accepting records a decision only — it does not commit, push, deploy or publish. Review reads and writes add zero model/tool calls.</p>
+    <p class="hint">The page displays the candidate manifest document and, for each mandatory evidence class, the opaque reference and the content the reviewer supplied. It never fetches, resolves or invents an evidence body, and it never claims that packet content came from a particular producer.</p>
     <p id="review-state" class="state" role="status" aria-live="polite">No review packet loaded.</p>
     <label for="review-manifest">Candidate manifest (the candidate document under review)</label>
     <textarea id="review-manifest" rows="6" aria-describedby="review-manifest-hint"></textarea>
-    <p id="review-manifest-hint" class="hint">Paste the candidate manifest JSON document. The document is forwarded to the Agent unchanged; this page does not rewrite, canonicalise or hash it.</p>
+    <p id="review-manifest-hint" class="hint">Paste the candidate manifest JSON document. This page forwards the pasted text to the Agent without re-encoding it (no parse-and-stringify rewrite); the Agent canonicalises the document and binds its own content hash. The page only parses a copy to show the task and candidate facts.</p>
     <p id="review-summary" class="state" role="status" aria-live="polite">No candidate manifest parsed yet.</p>
     <label for="review-manifest-sha">Candidate manifest SHA-256 (optional)</label>
     <input id="review-manifest-sha" type="text" autocomplete="off" spellcheck="false" aria-describedby="review-manifest-sha-hint">
     <p id="review-manifest-sha-hint" class="hint">Used only to read one existing decision back by candidate. A decision recorded from this page fills it with the Agent's canonical hash. A changed candidate then reads as gap or stale, never as the old acceptance.</p>
     <fieldset>
-      <legend>Five mandatory evidence classes (references only)</legend>
+      <legend>Five mandatory evidence classes (reference + content)</legend>
+      <p class="hint">Each mandatory class needs an opaque reference (an identifier or digest, one per line) and the content the reviewer read for that class. The content is stored and shown as the review packet text; this page never fetches, resolves or invents it. Bounds: 64 KiB per class, 256 KiB total.</p>
       <p id="review-missing" class="state" role="status" aria-live="polite"></p>
       <div class="review-class">
         <label for="review-evidence-candidate_baseline_diff">Candidate / baseline / diff</label>
         <textarea id="review-evidence-candidate_baseline_diff" data-evidence-kind="candidate_baseline_diff" rows="2" placeholder="one opaque reference per line"></textarea>
+        <textarea id="review-evidence-content-candidate_baseline_diff" class="review-content" data-evidence-kind="candidate_baseline_diff" rows="4" placeholder="evidence content for this class (shown to the reviewer and stored with the decision)"></textarea>
       </div>
       <div class="review-class">
         <label for="review-evidence-precheck">Precheck (mechanical + semantic)</label>
         <textarea id="review-evidence-precheck" data-evidence-kind="precheck" rows="2" placeholder="one opaque reference per line"></textarea>
+        <textarea id="review-evidence-content-precheck" class="review-content" data-evidence-kind="precheck" rows="4" placeholder="evidence content for this class (shown to the reviewer and stored with the decision)"></textarea>
       </div>
       <div class="review-class">
         <label for="review-evidence-verification">Step-by-step verification</label>
         <textarea id="review-evidence-verification" data-evidence-kind="verification" rows="2" placeholder="one opaque reference per line"></textarea>
+        <textarea id="review-evidence-content-verification" class="review-content" data-evidence-kind="verification" rows="4" placeholder="evidence content for this class (shown to the reviewer and stored with the decision)"></textarea>
       </div>
       <div class="review-class">
         <label for="review-evidence-unknown_cleanup_cost">Unknown / cleanup / cost</label>
         <textarea id="review-evidence-unknown_cleanup_cost" data-evidence-kind="unknown_cleanup_cost" rows="2" placeholder="one opaque reference per line"></textarea>
+        <textarea id="review-evidence-content-unknown_cleanup_cost" class="review-content" data-evidence-kind="unknown_cleanup_cost" rows="4" placeholder="evidence content for this class (shown to the reviewer and stored with the decision)"></textarea>
       </div>
       <div class="review-class">
         <label for="review-evidence-limits_uncovered">Limits / uncovered</label>
         <textarea id="review-evidence-limits_uncovered" data-evidence-kind="limits_uncovered" rows="2" placeholder="one opaque reference per line"></textarea>
+        <textarea id="review-evidence-content-limits_uncovered" class="review-content" data-evidence-kind="limits_uncovered" rows="4" placeholder="evidence content for this class (shown to the reviewer and stored with the decision)"></textarea>
       </div>
     </fieldset>
     <label for="review-reason">Reason</label>
@@ -822,12 +829,14 @@ async function stopRun() {
   }
 }
 // ---- Human review surface (#287) ----
-// The page displays the candidate manifest document and the evidence
-// references supplied for review. An evidence reference is an opaque kind+ref;
-// resolving it to content is a later seam and this page never pretends to have
-// that content. The Agent is the authority for the five-class accept gate, the
+// The page displays the candidate manifest document and, for each mandatory
+// evidence class, the opaque reference and the content the reviewer typed. The
+// content is review packet text: the page never fetches, resolves, invents or
+// re-labels it. The Agent is the authority for the five-class accept gate, the
 // actor and the decision time; this page mirrors the gate so an unacceptable
-// candidate cannot be submitted from here.
+// candidate cannot be submitted from here. The page forwards the pasted
+// manifest text verbatim (it parses a copy only for display) instead of
+// JSON.parse/stringify re-encoding it.
 const REVIEW_EVIDENCE_CLASSES = [
   { kind: "candidate_baseline_diff", label: "Candidate / baseline / diff" },
   { kind: "precheck", label: "Precheck (mechanical + semantic)" },
@@ -835,7 +844,7 @@ const REVIEW_EVIDENCE_CLASSES = [
   { kind: "unknown_cleanup_cost", label: "Unknown / cleanup / cost" },
   { kind: "limits_uncovered", label: "Limits / uncovered" }
 ];
-const REVIEW_EVIDENCE_NOTE = "The Agent returns evidence references only (kind + ref). Resolving a reference to its content is a later seam; this page displays the reference and never prints a body it does not have.";
+const REVIEW_EVIDENCE_NOTE = "Each evidence class carries an opaque reference (kind + ref) and the content the reviewer supplied. The Agent stores and returns both; this page displays the recorded content and never fetches, resolves or invents an evidence body.";
 function reviewManifestObject() {
   const text = byId("review-manifest").value.trim();
   if (!text) return null;
@@ -849,21 +858,43 @@ function reviewTaskID() {
   const taskID = manifest && typeof manifest.task_id === "string" ? manifest.task_id.trim() : "";
   return taskID;
 }
+function reviewEvidenceContent(kind) {
+  const input = byId("review-evidence-content-" + kind);
+  return input ? input.value : "";
+}
 function reviewEvidenceRefs() {
   const refs = [];
   for (const cls of REVIEW_EVIDENCE_CLASSES) {
     const input = byId("review-evidence-" + cls.kind);
     if (!input) continue;
+    const content = reviewEvidenceContent(cls.kind);
+    // The class content is packet text for the class; it rides on the class's
+    // first reference so the wire keeps one item per reference.
+    let contentAttached = false;
     for (const line of input.value.split("\n")) {
       const ref = line.trim();
-      if (ref) refs.push({ kind: cls.kind, ref: ref });
+      if (!ref) continue;
+      const item = { kind: cls.kind, ref: ref };
+      if (!contentAttached && content.trim()) {
+        item.content = content;
+        contentAttached = true;
+      }
+      refs.push(item);
     }
   }
   return refs;
 }
+function reviewClassState(cls) {
+  const input = byId("review-evidence-" + cls.kind);
+  const hasRef = !!input && input.value.split("\n").some((line) => line.trim());
+  const hasContent = !!reviewEvidenceContent(cls.kind).trim();
+  return { hasRef: hasRef, hasContent: hasContent };
+}
 function reviewMissingClasses() {
-  const present = new Set(reviewEvidenceRefs().map((item) => item.kind));
-  return REVIEW_EVIDENCE_CLASSES.filter((cls) => !present.has(cls.kind));
+  return REVIEW_EVIDENCE_CLASSES.filter((cls) => {
+    const state = reviewClassState(cls);
+    return !state.hasRef || !state.hasContent;
+  });
 }
 function renderReviewGate() {
   const text = byId("review-manifest").value.trim();
@@ -881,13 +912,18 @@ function renderReviewGate() {
     if (manifest.repo_ref) parts.push("repo " + manifest.repo_ref);
     if (manifest.baseline_commit) parts.push("baseline " + manifest.baseline_commit);
     if (manifest.diff_sha256) parts.push("diff " + manifest.diff_sha256);
-    parts.push("evidence references " + reviewEvidenceRefs().length);
+    const classes = REVIEW_EVIDENCE_CLASSES.filter((cls) => {
+      const state = reviewClassState(cls);
+      return state.hasRef && state.hasContent;
+    });
+    parts.push("evidence classes complete " + classes.length + "/5");
+    parts.push("references " + reviewEvidenceRefs().length);
     byId("review-summary").textContent = "Candidate manifest: " + parts.join(" · ") + ".";
   }
   if (missing.length) {
-    byId("review-missing").textContent = "Missing evidence class(es): " + missing.map((cls) => cls.label).join(", ") + ". Accept is unavailable until every mandatory class has at least one reference.";
+    byId("review-missing").textContent = "Incomplete evidence class(es): " + missing.map((cls) => cls.label).join(", ") + ". Accept is unavailable until every mandatory class has at least one reference and its content.";
   } else {
-    byId("review-missing").textContent = "All five mandatory evidence classes have at least one reference. Accept is available.";
+    byId("review-missing").textContent = "All five mandatory evidence classes have a reference and content. Accept is available.";
   }
 }
 function reviewField(label, value) {
@@ -922,34 +958,57 @@ function renderReviewDecision(decision, suffix, stale) {
   if (decision.reason) article.append(reviewField("reason", decision.reason));
   const evidence = Array.isArray(decision.evidence) ? decision.evidence : [];
   const evidenceHeading = document.createElement("h3");
-  evidenceHeading.textContent = "Evidence references (" + evidence.length + ")";
+  evidenceHeading.textContent = "Evidence classes: reference and content (" + evidence.length + ")";
   article.append(evidenceHeading);
   if (evidence.length === 0) {
     const empty = document.createElement("p");
     empty.className = "state";
-    empty.textContent = "No evidence reference was recorded with this decision.";
+    empty.textContent = "No evidence was recorded with this decision.";
     article.append(empty);
   } else {
     const list = document.createElement("ul");
     list.className = "evidence-list";
-    for (const ref of evidence) addLine(list, (ref.kind || "unknown class") + " · " + (ref.ref || "no reference"));
+    for (const ref of evidence) {
+      const item = document.createElement("li");
+      item.textContent = (ref.kind || "unknown class") + " · " + (ref.ref || "no reference");
+      const content = typeof ref.content === "string" ? ref.content : "";
+      if (content) {
+        const body = document.createElement("pre");
+        body.className = "document";
+        body.textContent = content;
+        item.append(body);
+      } else {
+        const missing = document.createElement("p");
+        missing.className = "state";
+        missing.textContent = "This class has no recorded content.";
+        item.append(missing);
+      }
+      list.append(item);
+    }
     article.append(list);
   }
   const evidenceNote = document.createElement("p");
   evidenceNote.className = "hint";
   evidenceNote.textContent = REVIEW_EVIDENCE_NOTE;
   article.append(evidenceNote);
-  const manifestHeading = document.createElement("h3");
-  manifestHeading.textContent = "Candidate manifest stored by the Agent";
-  article.append(manifestHeading);
-  const doc = document.createElement("pre");
-  doc.className = "document";
-  try {
-    doc.textContent = JSON.stringify(decision.candidate_manifest, null, 2);
-  } catch {
-    doc.textContent = String(decision.candidate_manifest || "");
+  if (decision.candidate_manifest !== undefined && decision.candidate_manifest !== null) {
+    const manifestHeading = document.createElement("h3");
+    manifestHeading.textContent = "Candidate manifest stored by the Agent";
+    article.append(manifestHeading);
+    const doc = document.createElement("pre");
+    doc.className = "document";
+    try {
+      doc.textContent = JSON.stringify(decision.candidate_manifest, null, 2);
+    } catch {
+      doc.textContent = String(decision.candidate_manifest || "");
+    }
+    article.append(doc);
+  } else {
+    const note = document.createElement("p");
+    note.className = "hint";
+    note.textContent = "A history/stale row is a summary and carries no candidate manifest; only the by-candidate found read returns the full document.";
+    article.append(note);
   }
-  article.append(doc);
   container.append(article);
 }
 function renderReviewHistory(decisions) {
@@ -974,7 +1033,8 @@ function renderReviewHistory(decisions) {
     meta.textContent = (decision.decision || "unknown") + " · " + (decision.actor || "unknown actor") + " · " + (decision.decided_at || "unknown time") + " · decision " + (decision.decision_id || "?");
     article.append(meta);
     article.append(reviewField("candidate manifest sha256", candidate.manifest_sha256 || "unknown"));
-    article.append(reviewField("evidence references", String(Array.isArray(decision.evidence) ? decision.evidence.length : 0)));
+    const evidenceCount = typeof decision.evidence_count === "number" ? decision.evidence_count : (Array.isArray(decision.evidence) ? decision.evidence.length : 0);
+    article.append(reviewField("evidence classes recorded", String(evidenceCount)));
     container.append(article);
   }
   const note = document.createElement("p");
@@ -982,7 +1042,18 @@ function renderReviewHistory(decisions) {
   note.textContent = "History is read-only and is not a binding proof: only the by-candidate read says whether a decision is bound to the candidate being reviewed. " + REVIEW_EVIDENCE_NOTE;
   container.append(note);
 }
+function reviewRequestBody(operationID, manifestText, evidence, decision, reason) {
+  // Raw-text passthrough: the pasted manifest bytes are embedded verbatim into
+  // the request body. The page never JSON.parse/stringify re-encodes the
+  // manifest; the Agent canonicalises and hashes its own copy.
+  return '{"operation_id":' + JSON.stringify(operationID) +
+    ',"candidate_manifest":' + manifestText +
+    ',"evidence":' + JSON.stringify(evidence) +
+    ',"decision":' + JSON.stringify(decision) +
+    ',"reason":' + JSON.stringify(reason) + "}";
+}
 async function submitReview(decision) {
+  const manifestText = byId("review-manifest").value;
   const manifest = reviewManifestObject();
   if (!manifest) { byId("review-state").textContent = "Load one candidate manifest JSON object before deciding."; return; }
   const taskID = reviewTaskID();
@@ -1008,7 +1079,7 @@ async function submitReview(decision) {
   byId("review-reject").disabled = true;
   byId("review-state").textContent = "Recording " + decision + " for task " + taskID + " with operation " + pending.operation_id + "…";
   try {
-    const { status, body } = await api("/api/review-decisions", { method: "POST", body: JSON.stringify({ operation_id: pending.operation_id, candidate_manifest: manifest, evidence: evidence, decision: decision, reason: reason }) });
+    const { status, body } = await api("/api/review-decisions", { method: "POST", body: reviewRequestBody(pending.operation_id, manifestText, evidence, decision, reason) });
     if (body.outcome === "created" || body.outcome === "replayed") {
       writeJSON(KEYS.review, null);
       const recorded = body.decision || {};
@@ -1103,6 +1174,8 @@ async function readReviewHistory() {
   for (const cls of REVIEW_EVIDENCE_CLASSES) {
     const input = byId("review-evidence-" + cls.kind);
     if (input) input.addEventListener("input", renderReviewGate);
+    const contentInput = byId("review-evidence-content-" + cls.kind);
+    if (contentInput) contentInput.addEventListener("input", renderReviewGate);
   }
   byId("review-accept").addEventListener("click", () => submitReview("accept"));
   byId("review-reject").addEventListener("click", () => submitReview("reject"));

@@ -485,27 +485,40 @@ returns) and no Stop is sent.
 
 The review surface records one human accept/reject decision against a candidate.
 The Agent owns the candidate facts, the durable decision and the five-class gate;
-this module forwards and displays. It has no model, Router or tool adapter, and
-resolving an evidence reference to its content is not implemented here: the
-Agent returns references only, so the page shows the reference and states that
-content resolution is a later seam.
+this module forwards and displays. It has no model, Router or tool adapter. Each
+of the five mandatory evidence classes carries an opaque reference (identifier or
+digest) and the bounded content the reviewer supplied; the Agent stores and
+returns both, and the page shows both. The Client never resolves a reference,
+fetches a body or labels a source: the content is the reviewer's packet text, not
+a claim about where it came from.
+
+Size bounds are shared with the Agent: 1 MiB candidate manifest, 64 KiB content
+per evidence class, 256 KiB content in total, one 2 MiB review request body and
+one 2 MiB Agent response read. The local host, the library and the Agent use the
+same values, so a packet the Client accepts is not refused by a smaller Agent
+body bound and a found answer is never truncated at the read bound.
 
 ### Write
 
 `POST /api/review-decisions` body:
-`{"operation_id":"<uuid>","candidate_manifest":<candidate manifest object>,"evidence":[{"kind":"...","ref":"..."}],"decision":"accept"|"reject","reason":"..."}`.
+`{"operation_id":"<uuid>","candidate_manifest":<candidate manifest object>,"evidence":[{"kind":"...","ref":"...","content":"..."}],"decision":"accept"|"reject","reason":"..."}`.
 
-- The candidate manifest document is forwarded byte for byte; the page does not
-  rewrite or hash it. The Agent canonicalises it and binds the hash by content.
+- The candidate manifest document is forwarded as raw text, byte for byte: the
+  page embeds the pasted document directly in the request body instead of
+  `JSON.parse`/`JSON.stringify` re-encoding it, and the library embeds the same
+  bytes in the forwarded Agent body. The Agent canonicalises the document and
+  binds its own content hash; the Client does not rewrite or hash it.
 - A caller cannot supply an `actor`, a top-level `task_id`, a scope or a
   decision time; unknown fields are refused (`400 invalid/invalid_json`). The
   task id shown on screen is read from the manifest document.
-- `accept` requires at least one reference in each of the five mandatory
-  classes: `candidate_baseline_diff`, `precheck`, `verification`,
-  `unknown_cleanup_cost` and `limits_uncovered`. A missing class is
-  `400 invalid/missing_evidence_class` and nothing is forwarded; the Agent
-  re-checks the same rule. An unknown kind, an empty or oversized ref and a
-  duplicate ref are also refused locally.
+- `accept` requires at least one reference **and its content** in each of the
+  five mandatory classes: `candidate_baseline_diff`, `precheck`,
+  `verification`, `unknown_cleanup_cost` and `limits_uncovered`. A missing class
+  is `400 invalid/missing_evidence_class`, missing class content is
+  `400 invalid/missing_evidence_content`, and nothing is forwarded; the Agent
+  re-checks the same rule. An unknown kind, an empty or oversized ref, a
+  duplicate ref, and content over the 64 KiB class or 256 KiB total bound are
+  also refused locally (`400 invalid/invalid_evidence_content`).
 - `reject` requires a non-empty reason (`400 invalid/missing_reason`) and may
   carry no evidence.
 - Outcomes: `201 created`, `200 replayed` (same identity and facts),
@@ -515,9 +528,10 @@ content resolution is a later seam.
   unknown/agent-unreachable` when the exchange failed (never reported as zero
   writes).
 - A stored decision binds `decision_id`, the candidate key (`manifest_sha256`
-  and the other content digests), the exact candidate manifest, the evidence
-  references, the actor fixed by the Agent and the Agent's decision time. No
-  commit, push, deploy or publication side effect exists.
+  and the other content digests), the exact candidate manifest, the five evidence
+  classes with their references and content, the actor fixed by the Agent and the
+  Agent's decision time. No commit, push, deploy or publication side effect
+  exists.
 
 ### Read
 
@@ -527,26 +541,32 @@ decision bound to exactly that candidate:
 - `200 found` — the decision bound to that candidate;
 - `200 gap` — no decision is bound to that candidate (a gap never carries an
   older decision);
-- `200 stale` — the by-candidate read is a gap and the task has another
-  decision; the answer names the requested and recorded manifest digests and
-  returns the newest decision as `latest`, explicitly not binding the candidate
-  being reviewed. A failed history probe keeps the Agent's `gap`, never a
-  claimed `stale`.
+- `200 stale` — the by-candidate read is a gap and one bounded history read
+  finds another decision of the same task; the answer names the requested and
+  recorded manifest digests and returns the newest decision as a summary
+  `latest`, explicitly not binding the candidate being reviewed. `stale` is
+  derived here, not returned by the Agent: the Agent only returns found/gap. A
+  failed history probe keeps the Agent's `gap`, never a claimed `stale`.
 
 Without `manifest_sha256`, `GET /api/review-decisions?task_id=...&limit=...`
-returns `200 listed` with the bounded decision history (limit 1..100, newest
-first). A listed row is history, not a binding proof.
+returns `200 listed` with the bounded decision history as summaries (limit
+1..100, newest first). A summary row carries the decision facts, the candidate
+key and `evidence_count`, but not the candidate manifest or the evidence
+content: a page of full records could exceed the Agent read bound and be
+truncated. A listed row is history, not a binding proof.
 
 ### Page
 
-The page has one review panel: the candidate manifest document, the five
-evidence-class reference fields, a reason, Accept/Reject and the two reads. It
-renders the candidate manifest and the evidence references only; it never
-resolves a reference to a body and it states that resolution is a later seam.
-Accept is disabled until the manifest is one JSON object and every one of the
-five classes has at least one reference. A pending write operation id is kept in
-browser `localStorage` (`vera.client.pendingReview`) so a retry replays the
-same identity instead of recording a second decision.
+The page has one review panel: the candidate manifest document, a reference
+field and a content field for each of the five evidence classes, a reason,
+Accept/Reject and the two reads. It renders the candidate manifest and, for every
+class, the recorded reference plus content; it never resolves a reference to a
+body, fetches one or invents one. Accept is disabled until the manifest is one
+JSON object and every one of the five classes has at least one reference and its
+content. The pasted manifest text is submitted verbatim (the page parses a copy
+only to display the task and candidate facts). A pending write operation id is
+kept in browser `localStorage` (`vera.client.pendingReview`) so a retry replays
+the same identity instead of recording a second decision.
 
 ### Boundaries
 
@@ -558,6 +578,11 @@ same identity instead of recording a second decision.
 - The `stale` label is derived from the Agent's own gap plus one bounded history
   read; it is never inferred from a locally computed manifest hash. The Client
   does not canonicalise or hash the candidate manifest.
+- Evidence content is displayed, never resolved: the Client does not fetch a
+  body, label a source or claim that the packet content came from the Agent's
+  precheck/verification production. AC1's readable five-class evidence is
+  satisfied at the review-packet level; wiring the content to the M3 evidence
+  producers remains a later consumer seam outside this module.
 
 ## Thin send layer
 
