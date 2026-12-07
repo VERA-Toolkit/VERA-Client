@@ -37,8 +37,9 @@ import (
 // from a locally computed manifest hash.
 //
 // Size bounds are shared with the Agent: a 1 MiB candidate manifest, 64 KiB of
-// content per evidence class, 256 KiB in total, one 2 MiB request body and one
-// 2 MiB response read. The history page is a summary page (no candidate
+// content per evidence class, 256 KiB in total, one 4 MiB request body and one
+// 4 MiB response read (4 MiB covers the six-bytes-per-byte JSON-escaping worst
+// case of the content bound). The history page is a summary page (no candidate
 // manifest, no evidence content), so it can never exceed that read bound; the
 // single by-candidate read returns the full record.
 
@@ -75,13 +76,14 @@ const (
 	// MaxReviewIdentifierBytes bounds a task or operation id.
 	MaxReviewIdentifierBytes = 256
 	// MaxReviewRequestBytes bounds one review POST body: the 1 MiB manifest
-	// bound plus the 256 KiB content bound and the JSON envelope/escaping
-	// allowance. The Agent development host uses the same route bound.
-	MaxReviewRequestBytes = 2 << 20
+	// bound plus the 256 KiB content bound. Content is bounded before JSON
+	// escaping (a control character escapes to six bytes), so 4 MiB is the
+	// escaped worst case; the Agent development host uses the same route bound.
+	MaxReviewRequestBytes = 4 << 20
 	// MaxReviewResponseBytes bounds one Agent answer read on the review seam. The
 	// by-candidate answer returns the full record (manifest plus content), so it
 	// needs the same bound as the request; the history page is summaries only.
-	MaxReviewResponseBytes = 2 << 20
+	MaxReviewResponseBytes = 4 << 20
 )
 
 // ReviewEvidenceKinds returns a copy of the five mandatory evidence classes in

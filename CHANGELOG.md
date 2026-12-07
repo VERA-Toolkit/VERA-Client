@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Raise the review request and Agent response bounds to 4 MiB (#312): the 1 MiB
+  manifest plus the 256 KiB evidence content can expand to six bytes per content
+  byte under JSON escaping, so the former 2 MiB bound could refuse a packet whose
+  classes were all within their own bounds. The cross-repo contract fixture
+  `docs/contracts/review-packet/bounds.json` in the main repo pins every bound,
+  and the library bounds are asserted against it.
 - Local Go module bootstrap.
 - Added the SQLite-backed local client store with a host-exclusive lock,
   format/version validation and transactional writes.
@@ -67,7 +73,7 @@
   a by-candidate read that reports the Agent's `found`/`gap`; `stale` is derived
   from one bounded history read when the Agent answers gap. The history page is
   a summary page (decision facts, candidate key, `evidence_count`; no candidate
-  manifest or evidence content), so the 2 MiB Agent read bound is never hit by a
+  manifest or evidence content), so the 4 MiB Agent read bound is never hit by a
   truncated page. The page shows the candidate manifest and, for each class, the
   recorded reference and content; review reads and writes add no model/tool call.
   No new dependency.

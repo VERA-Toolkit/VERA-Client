@@ -553,7 +553,7 @@ func TestReviewReadValidationAndAgentRefusals(t *testing.T) {
 }
 
 // TestReviewLocalBodyAndManifestBounds pins the local review body bound: a
-// packet over the shared 2 MiB body bound is refused during decode, and a
+// packet over the shared 4 MiB body bound is refused during decode, and a
 // manifest over the 1 MiB domain bound is refused after decode, before any
 // Agent request.
 func TestReviewLocalBodyAndManifestBounds(t *testing.T) {

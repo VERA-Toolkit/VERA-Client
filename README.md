@@ -493,8 +493,9 @@ fetches a body or labels a source: the content is the reviewer's packet text, no
 a claim about where it came from.
 
 Size bounds are shared with the Agent: 1 MiB candidate manifest, 64 KiB content
-per evidence class, 256 KiB content in total, one 2 MiB review request body and
-one 2 MiB Agent response read. The local host, the library and the Agent use the
+per evidence class, 256 KiB content in total, one 4 MiB review request body and
+one 4 MiB Agent response read (4 MiB covers the six-bytes-per-byte JSON-escaping
+worst case of the content bound). The local host, the library and the Agent use the
 same values, so a packet the Client accepts is not refused by a smaller Agent
 body bound and a found answer is never truncated at the read bound.
 
