@@ -5,9 +5,8 @@
 - Raise the review request and Agent response bounds to 4 MiB: the 1 MiB
   manifest plus the 256 KiB evidence content can expand to six bytes per content
   byte under JSON escaping, so the former 2 MiB bound could refuse a packet whose
-  classes were all within their own bounds. The cross-repo contract fixture
-  `docs/contracts/review-packet/bounds.json` in the main repo pins every bound,
-  and the library bounds are asserted against it.
+  classes were all within their own bounds. A shared cross-repo bounds contract
+  pins every bound, and the library bounds are asserted against it.
 - Local Go module bootstrap.
 - Added the SQLite-backed local client store with a host-exclusive lock,
   format/version validation and transactional writes.

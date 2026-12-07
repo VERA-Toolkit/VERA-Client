@@ -4,11 +4,10 @@ package client
 
 import "testing"
 
-// TestReviewPacketBoundsContract pins the review packet bounds to the
-// cross-repo contract fixture docs/contracts/review-packet/bounds.json in the
-// the shared review-packet contract. Changing a value here requires the same change in
+// TestReviewPacketBoundsContract pins the review packet bounds to the shared
+// review-packet contract. Changing a value here requires the same change in
 // the fixture, the Agent mirror (m3review/devhttp) and
-// scripts/contracts/check-review-packet-bounds.py.
+// the cross-repo bounds checker.
 func TestReviewPacketBoundsContract(t *testing.T) {
 	const (
 		wantManifestBytes = 1 << 20
