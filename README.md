@@ -22,6 +22,7 @@ pushing further internal contracts.
 ## Requirements and checks
 
 - Go 1.27.4.
+- Node.js 24.19.0, pinned in `.node-version`, for the executable human-review page render smoke; `scripts/check.sh` runs it and fails closed when node is missing or a different version.
 - Module: `github.com/VERA-Toolkit/VERA-Client` (repository path casing is intentional).
 - From MSYS2 UCRT64 or another Bash-capable development shell:
 
@@ -31,6 +32,7 @@ bash scripts/check.sh
 
 The checks use shared user Go caches and run with GOWORK=off and GOTOOLCHAIN=local.
 `scripts/check.sh` also fails if `go list -deps ./...` contains `vera-router`.
+The render smoke needs no npm install, network or model; the checks otherwise use only the Go toolchain.
 The store/sender tests that need Windows SKIP on other platforms; the Windows
 gate used for this change reported 0 skipped tests.
 
@@ -62,9 +64,11 @@ cached afterwards). `scripts/check.sh` runs gofmt, vet, test and build.
 - `cmd/vera-client-host/`: the development-only local web host.
 - `internal/hostapi/`: the page/API handler, session forwarding and local state
   merge.
-- `web/`: the one embedded page (plain HTML, CSS and browser JavaScript).
+- `web/`: the one embedded page (plain HTML, CSS and browser JavaScript);
+  `web/test/render-review-smoke.mjs` executes the page's review renderer against
+  a minimal DOM stub.
 - `scripts/check.sh`: gofmt, vet, test and build with `GOWORK=off` and
-  `GOTOOLCHAIN=local`.
+  `GOTOOLCHAIN=local`, plus the pinned-node render smoke.
 
 ## Local store
 
