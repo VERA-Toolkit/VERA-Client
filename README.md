@@ -1,6 +1,4 @@
-  `web/test/render-review-smoke.mjs` executes the page's review renderer
-- `scripts/check.sh`: gofmt, vet, test and build with `GOWORK=off` and
-  `GOTOOLCHAIN=local`, plus the pinned-node render smoke.
+# VERA-Client
 
 User-facing client and development-only local host.
 
@@ -759,4 +757,4 @@ accepted.
 
 ## License
 
-- `web/`: the one embedded page (plain HTML, CSS and browser JavaScript);
+Code: Apache-2.0 (see LICENSE). Original repository documentation: [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
