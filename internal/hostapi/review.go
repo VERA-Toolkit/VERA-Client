@@ -38,7 +38,7 @@ import (
 const (
 	// maxReviewRequestBytes bounds one local review write body. It is larger than
 	// the ordinary API bound because the body carries the 1 MiB candidate
-	// manifest plus the bounded evidence content; it is the same 2 MiB bound the
+	// manifest plus the bounded evidence content; it is the same 4 MiB bound the
 	// Client library uses and the Agent review route enforces.
 	maxReviewRequestBytes = client.MaxReviewRequestBytes
 
