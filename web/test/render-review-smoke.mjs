@@ -16,6 +16,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { runMarkdownRenderSmoke } from "./markdown-render-smoke.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pagePath = resolve(here, "..", "..", "web", "index.html");
@@ -179,9 +180,15 @@ check(
 const emptyFull = render({ decision: "reject", evidence: [] }, { suffix: "found" });
 check("empty full record", emptyFull, ["No evidence was recorded with this decision."], []);
 
+// The assistant Markdown renderer lives in the same page and needs the same
+// gate; run it here so `scripts/check.sh` keeps a single render-smoke entry.
+const markdown = runMarkdownRenderSmoke();
+failures.push(...markdown.failures);
+
 if (failures.length > 0) {
   console.error("RENDER_SMOKE_FAIL (" + failures.length + " failure(s))");
   for (const failure of failures) console.error("  - " + failure);
   process.exit(1);
 }
 console.log("RENDER_CHECK_PASS (full, summary, stale, empty evidence)");
+console.log("MARKDOWN_RENDER_CHECK_PASS (" + markdown.cases + " cases)");

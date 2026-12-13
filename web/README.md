@@ -14,3 +14,11 @@ content and says that resolution is a later seam. It is visible only when a
 local Client host is explicitly started against an Agent development host.
 Every page and response carries `development-only, unauthenticated,
 unisolated`, which is a warning, not a security control.
+
+Assistant text is rendered as a small Markdown subset: paragraphs and line
+breaks, `#`–`######` headings, bold/italic emphasis, inline and fenced code,
+unordered/ordered lists, blockquotes, thematic breaks and links whose target
+is `http`/`https`. The renderer builds DOM elements and text nodes; it never
+parses raw HTML (`<script>` stays visible text), and a link with any other
+scheme stays literal text. Partial streaming Markdown is rendered as far as it
+is well formed instead of failing.
