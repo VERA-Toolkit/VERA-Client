@@ -8,6 +8,10 @@
 // decision bound to a candidate manifest and its five mandatory evidence
 // reference classes, with by-candidate and by-task reads), and the
 // session-directory and creation-journal extension used by the local web host.
+// The host also reads one bounded page of admitted session input content from
+// the Agent so the page can render the user side of each turn; that read is
+// read-only, keeps no text locally, and fails closed instead of answering an
+// empty page.
 //
 // The store keeps its database and WAL companions under the platform runtime
 // data directory, validates the database before use, and writes through SQLite
@@ -21,5 +25,6 @@
 // an unresolved operation to make room; a full index refuses a new creation
 // before any request. The review seam forwards decisions and displays evidence
 // references only; it never resolves a reference to content and it never
-// commits, pushes, deploys or publishes.
+// commits, pushes, deploys or publishes. The input-content read never admits,
+// resends or rewrites anything: it only shows the Agent's own text.
 package client

@@ -95,6 +95,7 @@ type fakeAgent struct {
 	lists       int
 	gets        int
 	inputs      int
+	inputLists  int
 	firstInputs int
 	lookups     int
 
@@ -107,6 +108,7 @@ type fakeAgent struct {
 	list       func(limit, cursor string) (int, string)
 	get        func(id string) (int, string)
 	input      func(id, op, text string) (int, string)
+	listInputs func(sessionID, limit string) (int, string)
 	firstInput func(op, premise, text string) (int, string)
 	lookup     func(kind, id string) (int, string)
 }
@@ -156,6 +158,11 @@ func (f *fakeAgent) start(t *testing.T) *httptest.Server {
 			if f.list != nil {
 				status, body = f.list(r.URL.Query().Get("limit"), r.URL.Query().Get("cursor"))
 			}
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/sessions/") && strings.HasSuffix(r.URL.Path, "/inputs"):
+			f.inputLists++
+			if f.listInputs != nil {
+				status, body = f.listInputs(strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/sessions/"), "/inputs"), r.URL.Query().Get("limit"))
+			}
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/sessions/"):
 			f.gets++
 			if f.get != nil {
@@ -197,6 +204,13 @@ func (f *fakeAgent) firstInputCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.firstInputs
+}
+
+// inputListCount returns how many input-content reads reached the fake Agent.
+func (f *fakeAgent) inputListCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.inputLists
 }
 
 // businessRequests returns the recorded non-health requests.
