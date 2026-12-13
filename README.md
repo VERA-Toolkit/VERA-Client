@@ -30,6 +30,7 @@ go run ./cmd/vera-client-host --agent http://127.0.0.1:<agent-port> --listen 127
 | 草稿与发送 | 建会话产生本地草稿，首条输入时 Agent 侧会话才形成；输入先耐久保存再发送 |
 | M1 turn/run | 显式 turn、SSE 事件按 seq 去重/续读（Last-Event-ID）、Stop、历史读取 |
 | M3 人审 | 候选 manifest + 五类证据引用/有界 content、accept/reject、按候选或任务读回决定 |
+| 会话标题 | Agent 权威的可变标题；列表/当前标题旁内联改名，乐观更新、失败回滚、版本冲突提示刷新 |
 | 页面 | 单页 Web + 同源 JSON API；loopback Host、同源 Origin、启动时固定 Agent instance id |
 
 ## Run against the Agent

@@ -45,3 +45,37 @@ that has no terminal answer yet (`not-sent` or `unknown`). That text stays in
 browser local storage so a retry reuses the same operation id without retyping.
 It is cleared as soon as the answer is `accepted`, `replayed` or `refused`, and it
 is never used to render the transcript: history always comes from the Agent.
+
+## Renaming a session
+
+The Agent owns the title. A saved session offers a `Rename` entry in the session
+list and next to the conversation heading. The entry opens one inline editor:
+`Enter` saves, `Escape` cancels, and Save/Cancel do the same. An unbound draft
+has no Agent session yet and therefore no rename entry; the host refuses an
+unbound draft id instead of writing a client-local title the Agent does not
+know about.
+
+The page sends `PATCH /api/sessions/{id}` with only `{"title": ...}` or, after an
+earlier rename in this page session, `{"title": ..., "expected_version": n}`.
+The host forwards it to the Agent's `PATCH /sessions/{id}` with the pinned Agent
+instance and passes the Agent's answer through: `200 renamed` with the session's
+`title`, `title_source`, `title_version` and `title_updated_at`; the closed
+refusals (`400 invalid/invalid_title`, `400 invalid/invalid_expected_version`,
+`409 conflict/title_version_mismatch`, and the rest); or `200 gap` for an unknown
+or cross-scope session, which never discloses another scope.
+
+The page trims surrounding whitespace before saving, then refuses an empty,
+whitespace-only, over-long, multi-line or control-character title without
+sending it. The local host re-validates what it receives before any Agent
+request: 1-80 Unicode code points, one line, no control characters, and no
+surrounding whitespace, and the library checks the same rule again before it
+builds the Agent request.
+
+The list and heading update optimistically while the request is in flight. A
+successful answer replaces that preview with the Agent's own title and records
+its version for the next compare-and-swap; any refusal, gap, conflict or unknown
+answer rolls the preview back to the last Agent title and shows the reason. A
+version conflict asks for a refresh and drops the stale version so the next edit
+is unconditional. No title is written to browser local storage or the client
+store: the Agent remains the only title authority, and a reload always shows the
+Agent's title. The rename adds zero model or tool calls.

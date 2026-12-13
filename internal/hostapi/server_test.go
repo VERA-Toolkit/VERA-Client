@@ -97,6 +97,7 @@ type fakeAgent struct {
 	inputs      int
 	inputLists  int
 	firstInputs int
+	renames     int
 	lookups     int
 
 	requests []recordedRequest
@@ -110,6 +111,7 @@ type fakeAgent struct {
 	input      func(id, op, text string) (int, string)
 	listInputs func(sessionID, limit string) (int, string)
 	firstInput func(op, premise, text string) (int, string)
+	rename     func(id string, body []byte) (int, string)
 	lookup     func(kind, id string) (int, string)
 }
 
@@ -152,6 +154,11 @@ func (f *fakeAgent) start(t *testing.T) *httptest.Server {
 			_ = json.Unmarshal(raw, &req)
 			if f.firstInput != nil {
 				status, body = f.firstInput(req.OperationID, req.PremiseBasis, req.ContentText)
+			}
+		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/sessions/"):
+			f.renames++
+			if f.rename != nil {
+				status, body = f.rename(strings.TrimPrefix(r.URL.Path, "/sessions/"), raw)
 			}
 		case r.Method == http.MethodGet && r.URL.Path == "/sessions":
 			f.lists++
@@ -211,6 +218,13 @@ func (f *fakeAgent) inputListCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.inputLists
+}
+
+// renameCount returns how many session-title updates reached the fake Agent.
+func (f *fakeAgent) renameCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.renames
 }
 
 // businessRequests returns the recorded non-health requests.

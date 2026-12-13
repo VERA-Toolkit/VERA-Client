@@ -142,7 +142,17 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
   list-style: none; margin: 0; padding: 2px; display: flex; flex-direction: column; gap: 4px;
   overflow: auto; min-height: 0; flex: 1 1 auto;
 }
-.session-list li { min-width: 0; }
+.session-list li {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px;
+  align-items: center;
+}
+.session-list .session-rename { opacity: 0; transition: opacity .12s ease; }
+.session-list li:hover .session-rename,
+.session-list .session-rename:focus-visible,
+.session-list button[aria-current="true"] + .session-rename { opacity: 1; }
 .session-list button {
   width: 100%; text-align: left; border: 1px solid transparent;
   background: transparent; color: var(--ink-2);
@@ -191,6 +201,10 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
   padding: 16px 24px 12px; border-bottom: 1px solid var(--line);
 }
 .workspace-head h2 { margin: 2px 0 0; font-size: 17px; font-weight: 650; }
+.workspace-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.rename-form { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.rename-form input[type="text"] { width: 340px; max-width: 100%; min-height: 34px; padding: 6px 10px; }
+.rename-form .hint { flex: 1 1 100%; margin: 0; }
 .workspace-meta { text-align: right; max-width: 52%; }
 .workspace-meta .status { font-size: 12px; color: var(--muted); }
 .transcript-wrap { flex: 1 1 auto; min-height: 0; overflow: auto; scroll-behavior: smooth; }
@@ -381,7 +395,18 @@ legend { padding: 0 4px; color: var(--ink-2); font-size: 12px; font-weight: 600;
     <div class="workspace-head">
       <div>
         <span class="eyebrow">Conversation</span>
-        <h2 id="conversation-heading">Current session</h2>
+        <div class="workspace-title">
+          <h2 id="conversation-heading">Current session</h2>
+          <button id="rename-title" class="btn ghost small" type="button" hidden title="Rename this session's title">Rename</button>
+        </div>
+        <div id="rename-form" class="rename-form" hidden aria-label="Rename session">
+          <label class="sr-only" for="rename-input">New title</label>
+          <input id="rename-input" type="text" maxlength="160" autocomplete="off" spellcheck="false" aria-describedby="rename-hint">
+          <button id="rename-save" class="btn primary small" type="button">Save</button>
+          <button id="rename-cancel" class="btn secondary small" type="button">Cancel</button>
+          <span id="rename-state" class="status small" role="status" aria-live="polite"></span>
+          <p id="rename-hint" class="hint">1–80 characters on one line. The Agent owns the title; Enter saves, Escape cancels, and a failed save is rolled back here.</p>
+        </div>
       </div>
       <div class="workspace-meta">
         <span id="conversation-state" class="status" role="status" aria-live="polite">No session selected.</span>
@@ -509,6 +534,31 @@ const runs = new Map();
 // streams holds the one EventSource per open run. Switching sessions does not
 // close them and never sends a Stop.
 const streams = new Map();
+// titleState mirrors the Agent's title facts for display only. sessions and
+// current are the last reads, versions holds the last title version a rename
+// answer returned, and optimistic holds a title shown while one rename is in
+// flight. None of it is persisted: the Agent remains the only title authority,
+// so a reload always shows the Agent's title again.
+const titleState = { sessions: [], current: null, versions: new Map(), optimistic: new Map() };
+const renameEditor = createSessionRenameEditor({
+  byId: byId,
+  titleOf: (sessionID) => {
+    const preview = titleState.optimistic.get(sessionID);
+    if (typeof preview === "string") return preview;
+    return sessionTitleFromBase(sessionID);
+  },
+  canRename: (sessionID) => canRenameSession(sessionID),
+  sendRename: (sessionID, title, expectedVersion) => requestSessionRename(sessionID, title, expectedVersion),
+  previewTitle: (sessionID, title) => { titleState.optimistic.set(sessionID, title); },
+  clearPreview: (sessionID) => { titleState.optimistic.delete(sessionID); },
+  commitTitle: (sessionID, title) => commitSessionTitle(sessionID, title),
+  versionOf: (sessionID) => (titleState.versions.has(sessionID) ? titleState.versions.get(sessionID) : null),
+  setVersion: (sessionID, version) => {
+    if (typeof version === "number" && Number.isInteger(version) && version >= 0) titleState.versions.set(sessionID, version);
+    else titleState.versions.delete(sessionID);
+  },
+  onTitleChange: () => { renderSessionList(); renderCurrentTitle(); }
+});
 
 // TRANSCRIPT ASSOCIATION START
 // inputsBySession holds the Agent's read-only input page per session, keyed by
@@ -628,6 +678,180 @@ function refusalText(refusal) {
   if (!refusal) return "refused";
   return refusal.code + (refusal.reason ? "/" + refusal.reason : "");
 }
+// SESSION RENAME START
+// The Agent is the only owner of a session title. This page keeps the last read
+// title and the last version the Agent returned in memory; it never writes a
+// title to local storage or the client store, so a reload always shows the
+// Agent's title and a failed rename rolls back to the last Agent fact.
+const SESSION_TITLE_MAX_CODE_POINTS = 80;
+// normalizeSessionTitle trims what the user typed. The Agent trims surrounding
+// whitespace too, and the local host refuses an untrimmed title instead of
+// forwarding it, so the page trims once and sends the exact value it shows.
+function normalizeSessionTitle(raw) {
+  return (typeof raw === "string" ? raw : "").trim();
+}
+// sessionTitleProblem mirrors the rename contract: 1-80 code points, one line,
+// no control characters, and not empty/whitespace-only.
+function sessionTitleProblem(raw) {
+  const title = normalizeSessionTitle(raw);
+  if (!title) return "A title must not be empty.";
+  if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(title)) return "A title must be one line without control characters.";
+  if (Array.from(title).length > SESSION_TITLE_MAX_CODE_POINTS) return "A title must be at most 80 characters (one emoji or CJK character counts once).";
+  return "";
+}
+// classifySessionRename normalizes one host answer. A 409 refusal is the
+// version-conflict branch, kept separate so the page can tell the user to
+// refresh instead of retrying a stale precondition.
+function classifySessionRename(status, body) {
+  const rename = body && typeof body === "object" ? body : {};
+  if (rename.outcome === "renamed") {
+    const session = rename.session || {};
+    if (typeof session.session_id === "string" && session.session_id && typeof session.title === "string" && session.title) {
+      return { outcome: "renamed", title: session.title, version: session.title_version, source: session.title_source || "" };
+    }
+    return { outcome: "unknown", detail: "the renamed answer named no session title" };
+  }
+  if (rename.outcome === "refused" && rename.refusal) {
+    const label = rename.refusal.code + (rename.refusal.reason ? "/" + rename.refusal.reason : "");
+    if (rename.refusal.code === "conflict") return { outcome: "conflict", label: label };
+    return { outcome: "refused", label: label };
+  }
+  if (rename.outcome === "gap") return { outcome: "gap", gap: rename.gap || {} };
+  return { outcome: "unknown", detail: rename.stage || rename.outcome || ("status " + status) };
+}
+// addSessionRenameEntry appends the per-row rename entry to one list item. It is
+// a real button, so the entry is keyboard reachable even when the row is not
+// hovered.
+function addSessionRenameEntry(item, sessionID, begin) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "session-rename btn ghost small";
+  button.setAttribute("data-session-id", sessionID);
+  button.title = "Rename this session";
+  button.textContent = "Rename";
+  button.addEventListener("click", () => begin(sessionID));
+  item.append(button);
+  return button;
+}
+// createSessionRenameEditor is the inline rename state machine shared by the
+// list entry and the workspace heading. DOM and network access go through deps
+// so the render smoke drives the same code path without a browser.
+function createSessionRenameEditor(deps) {
+  let editing = null;
+  let busy = false;
+  function setState(message) {
+    const state = deps.byId("rename-state");
+    if (state) state.textContent = message || "";
+  }
+  function showForm(show) {
+    const form = deps.byId("rename-form");
+    if (form) form.hidden = !show;
+  }
+  function setTarget(sessionID) {
+    const button = deps.byId("rename-title");
+    if (button) button.hidden = !sessionID;
+    if (!sessionID) { editing = null; showForm(false); setState(""); }
+  }
+  function begin(sessionID) {
+    if (!sessionID || !deps.canRename(sessionID)) {
+      setState("Select a saved session to rename it.");
+      return false;
+    }
+    if (busy) { setState("Wait for the current rename to finish."); return false; }
+    editing = { sessionID: sessionID, previous: deps.titleOf(sessionID) };
+    const input = deps.byId("rename-input");
+    if (input) { input.value = editing.previous; if (input.focus) input.focus(); }
+    showForm(true);
+    setState("Editing the title. Enter saves, Escape cancels.");
+    return true;
+  }
+  function cancel(message) {
+    if (busy) return false;
+    editing = null;
+    showForm(false);
+    setState(message || "Rename cancelled.");
+    return true;
+  }
+  async function save(rawTitle) {
+    if (!editing) return { outcome: "not-editing" };
+    if (busy) return { outcome: "busy" };
+    const title = normalizeSessionTitle(rawTitle);
+    const problem = sessionTitleProblem(rawTitle);
+    if (problem) { setState(problem); return { outcome: "invalid", error: problem }; }
+    const sessionID = editing.sessionID;
+    const previous = editing.previous;
+    const expectedVersion = deps.versionOf(sessionID);
+    busy = true;
+    deps.previewTitle(sessionID, title);
+    deps.onTitleChange();
+    setState("Saving the title…");
+    let result;
+    try {
+      result = await deps.sendRename(sessionID, title, expectedVersion);
+    } catch (error) {
+      result = { outcome: "unknown", detail: String((error && error.message) || error) };
+    }
+    busy = false;
+    if (result && result.outcome === "renamed") {
+      deps.clearPreview(sessionID);
+      deps.commitTitle(sessionID, result.title);
+      deps.setVersion(sessionID, result.version);
+      editing = null;
+      showForm(false);
+      deps.onTitleChange();
+      setState("Renamed. The Agent now reports version " + result.version + " (source " + (result.source || "unknown") + ").");
+      return result;
+    }
+    deps.clearPreview(sessionID);
+    deps.onTitleChange();
+    if (result && result.outcome === "conflict") {
+      // A stale precondition means this page's version is out of date. Drop it
+      // so a retry after a refresh is an unconditional update instead of the
+      // same 409 forever.
+      deps.setVersion(sessionID, null);
+      setState("The title changed elsewhere (version conflict: " + (result.label || "conflict") + "). Your edit was rolled back; refresh to see the Agent's title, then edit again.");
+      return result;
+    }
+    if (result && result.outcome === "gap") {
+      setState("The Agent does not expose this session; your edit was rolled back. Refresh the list.");
+      return result;
+    }
+    if (result && result.outcome === "refused") {
+      setState("Rename refused: " + (result.label || "refused") + ". Your edit was rolled back.");
+      return result;
+    }
+    // An unknown answer may have applied. Dropping the version makes the next
+    // edit unconditional after the user refreshes; the message never claims the
+    // old title is still current.
+    deps.setVersion(sessionID, null);
+    setState("Rename outcome unknown (" + ((result && result.detail) || "agent unreachable") + "). The title may or may not have changed; refresh to read the Agent's title.");
+    return result || { outcome: "unknown" };
+  }
+  function handleKey(event) {
+    if (!editing || !event) return false;
+    if (event.key === "Enter") {
+      const input = deps.byId("rename-input");
+      save(input ? input.value : "");
+      return true;
+    }
+    if (event.key === "Escape") {
+      cancel("");
+      return true;
+    }
+    return false;
+  }
+  return {
+    setTarget: setTarget,
+    begin: begin,
+    cancel: cancel,
+    save: save,
+    handleKey: handleKey,
+    isEditing: () => editing !== null,
+    isBusy: () => busy,
+    target: () => (editing ? editing.sessionID : "")
+  };
+}
+// SESSION RENAME END
 function renderHealth(body) {
   if (body.status === "ok" && body.agent) {
     byId("health-state").textContent = "ok · agent " + body.agent.instance_id + " · schema " + body.agent.schema_version + " · model calls " + body.agent.model_calls + " · tool calls " + body.agent.tool_calls;
@@ -655,7 +879,14 @@ function renderInputs(local) {
   }
 }
 async function loadSession(id) {
-  if (!id) { byId("selected-state").textContent = "No session selected."; renderInputs(null); return; }
+  if (!id) {
+    titleState.current = null;
+    renameEditor.setTarget("");
+    byId("selected-state").textContent = "No session selected.";
+    renderCurrentTitle();
+    renderInputs(null);
+    return;
+  }
   const { body } = await api("/api/sessions/" + encodeURIComponent(id));
   if (body.outcome === "found" && body.session) {
     const session = body.session;
@@ -666,22 +897,37 @@ async function loadSession(id) {
       localStorage.setItem(KEYS.selected, selected);
     }
     if (session.draft) {
+      // A draft has no Agent title to rename; only a formed session does.
+      titleState.current = null;
+      renameEditor.setTarget("");
       const refused = session.last_refusal ? " Last attempt was refused: " + session.last_refusal + "." : "";
       byId("selected-state").textContent = "Draft " + session.title + " (" + session.session_id + ", created " + session.created_at + ") — send the first input to start this session." + refused;
+      byId("conversation-heading").textContent = session.title || "Current session";
       renderInputs(body.local);
       await refreshSessionReads(selected);
       return;
     }
-    byId("selected-state").textContent = "Selected " + session.title + " (" + session.session_id + ", created " + session.created_at + ")";
+    titleState.current = session;
+    renameEditor.setTarget(session.session_id);
+    renderCurrentTitle();
     renderInputs(body.local);
   } else if (body.outcome === "gap") {
+    titleState.current = null;
+    renameEditor.setTarget("");
     byId("selected-state").textContent = "Session " + id + " is not available: gap/" + (body.gap ? body.gap.reason : "unknown");
+    renderCurrentTitle();
     renderInputs(body.local);
   } else if (body.outcome === "refused") {
+    titleState.current = null;
+    renameEditor.setTarget("");
     byId("selected-state").textContent = "Session " + id + " refused: " + refusalText(body.refusal);
+    renderCurrentTitle();
     renderInputs(null);
   } else {
+    titleState.current = null;
+    renameEditor.setTarget("");
     byId("selected-state").textContent = "Session " + id + ": " + (body.outcome || "unknown outcome") + (body.detail ? " — " + body.detail : "");
+    renderCurrentTitle();
     renderInputs(body.local);
   }
   await refreshSessionReads(selected);
@@ -739,30 +985,99 @@ async function lookupCreation(operationID) {
     byId("unresolved-state").textContent = "Lookup failed: " + error.message + ". Nothing was resent.";
   }
 }
+function sessionTitleFromBase(sessionID) {
+  if (titleState.current && titleState.current.session_id === sessionID) return titleState.current.title;
+  for (const entry of titleState.sessions) if (entry.session_id === sessionID) return entry.title;
+  return "";
+}
+function titleOfSession(session) {
+  const preview = titleState.optimistic.get(session.session_id);
+  return typeof preview === "string" ? preview : session.title;
+}
+function canRenameSession(sessionID) {
+  if (titleState.current && titleState.current.session_id === sessionID) return true;
+  for (const entry of titleState.sessions) if (entry.session_id === sessionID) return entry.draft !== true;
+  return false;
+}
+function commitSessionTitle(sessionID, title) {
+  if (titleState.current && titleState.current.session_id === sessionID) titleState.current.title = title;
+  for (const entry of titleState.sessions) if (entry.session_id === sessionID) entry.title = title;
+}
+// renderCurrentTitle draws the selected Agent session's title from the last
+// read plus any in-flight optimistic preview. It is the only place the heading
+// and the selected-state line are written, so a rename cannot leave them
+// disagreeing with each other.
+function renderCurrentTitle() {
+  const heading = byId("conversation-heading");
+  const current = titleState.current;
+  if (!current) { heading.textContent = "Current session"; return; }
+  const title = titleOfSession(current);
+  heading.textContent = title;
+  byId("selected-state").textContent = "Selected " + title + " (" + current.session_id + ", created " + current.created_at + ")";
+}
+// requestSessionRename sends one title update through the same-origin host and
+// normalizes its answer. save() has already trimmed the value, so the body
+// carries exactly the title shown in the editor.
+async function requestSessionRename(sessionID, title, expectedVersion) {
+  const payload = { title: title };
+  if (typeof expectedVersion === "number") payload.expected_version = expectedVersion;
+  try {
+    const { status, body } = await api("/api/sessions/" + encodeURIComponent(sessionID), { method: "PATCH", body: JSON.stringify(payload) });
+    return classifySessionRename(status, body);
+  } catch (error) {
+    return { outcome: "unknown", detail: "request failed: " + ((error && error.message) || String(error)) };
+  }
+}
 async function loadList() {
   const { body } = await api("/api/sessions?limit=50");
-  const list = byId("sessions");
-  list.replaceChildren();
   if (body.outcome !== "listed" || !Array.isArray(body.sessions)) {
     byId("list-state").textContent = "Session list failed: " + (body.outcome === "refused" ? refusalText(body.refusal) : (body.detail || body.outcome || "unknown error"));
     return;
   }
+  titleState.sessions = body.sessions;
   renderUnresolved(body.unresolved_creations, body.unresolved_creations_error);
   byId("list-state").textContent = body.sessions.length === 0 ? "No sessions yet." : body.sessions.length + " session(s)" + (body.has_more ? " · more available" : "");
-  for (const session of body.sessions) {
+  // The listing is the Agent's latest title for the visible page. Keep the
+  // heading in step when the selected session is on it; an in-flight optimistic
+  // preview still wins in titleOfSession.
+  if (titleState.current) {
+    for (const entry of body.sessions) {
+      if (entry.session_id === titleState.current.session_id && entry.draft !== true) {
+        titleState.current.title = entry.title;
+        break;
+      }
+    }
+    renderCurrentTitle();
+  }
+  renderSessionList();
+}
+// renderSessionList draws the last listing with any in-flight optimistic title.
+// A draft has no Agent session yet, so it has no rename entry.
+function renderSessionList() {
+  const list = byId("sessions");
+  list.replaceChildren();
+  for (const session of titleState.sessions) {
     const item = document.createElement("li");
     const button = document.createElement("button");
     button.type = "button";
     const isDraft = session.draft === true;
     const local = session.local && Array.isArray(session.local.inputs) ? session.local.inputs.length + " known input(s)" : "not tracked locally";
+    const title = titleOfSession(session);
     button.textContent = isDraft
-      ? "New session draft · " + session.title + " · " + session.session_id
-      : session.title + " · " + session.session_id + " · " + local;
+      ? "New session draft · " + title + " · " + session.session_id
+      : title + " · " + session.session_id + " · " + local;
     if (session.session_id === selected) button.setAttribute("aria-current", "true");
     button.addEventListener("click", () => selectSession(session.session_id));
     item.append(button);
+    if (!isDraft) addSessionRenameEntry(item, session.session_id, renameEntry);
     list.append(item);
   }
+}
+// renameEntry opens the inline editor for a list row. A row that is not the
+// selected session is selected first so the heading and the editor agree.
+async function renameEntry(sessionID) {
+  if (selected !== sessionID) await selectSession(sessionID);
+  renameEditor.begin(sessionID);
 }
 async function selectSession(id) {
   selected = id;
@@ -1914,6 +2229,12 @@ async function readReviewHistory() {
   byId("create").addEventListener("click", createSession);
   byId("refresh").addEventListener("click", loadList);
   byId("health-check").addEventListener("click", loadHealth);
+  byId("rename-title").addEventListener("click", () => { if (selected) renameEditor.begin(selected); });
+  byId("rename-save").addEventListener("click", () => renameEditor.save(byId("rename-input").value));
+  byId("rename-cancel").addEventListener("click", () => renameEditor.cancel(""));
+  byId("rename-input").addEventListener("keydown", (event) => {
+    if (renameEditor.handleKey(event)) event.preventDefault();
+  });
 byId("toggle-review").addEventListener("click", () => {
   const app = document.querySelector(".app");
   app.classList.toggle("review-open");
