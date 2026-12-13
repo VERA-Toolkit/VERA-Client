@@ -21,6 +21,11 @@
   (it has no Agent session), and no title is written to local storage or the
   client store: the Agent stays the title authority. No new dependency; no
   model or tool call.
+- Fixed the inline rename editor across a session switch: loading another
+  session closes the editor and clears its input, and a save whose session is
+  no longer selected is discarded before any request, so Enter can never rename
+  the session the user just left. The optimistic/rollback/conflict behavior is
+  unchanged.
 - Raise the review request and Agent response bounds to 4 MiB: the 1 MiB
   manifest plus the 256 KiB evidence content can expand to six bytes per content
   byte under JSON escaping, so the former 2 MiB bound could refuse a packet whose

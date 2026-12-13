@@ -81,6 +81,7 @@ function editorHarness(api, options = {}) {
     previews: new Map(),
     calls: [],
     redraws: 0,
+    selected: "s-1",
   };
   let send = options.send || (() => Promise.resolve({ outcome: "renamed", title: "New title", version: 4, source: "user" }));
   const editor = api.createSessionRenameEditor({
@@ -91,6 +92,7 @@ function editorHarness(api, options = {}) {
       return state.titles.get(id) || "";
     },
     canRename: (id) => (options.canRename ? options.canRename(id) : id === "s-1"),
+    isSelected: (id) => (options.isSelected ? options.isSelected(id) : id === state.selected),
     sendRename: (id, title, version) => {
       state.calls.push({ id, title, version });
       return send(id, title, version);
@@ -288,6 +290,41 @@ export async function runRenameRenderSmoke() {
     await Promise.resolve();
     expect("Enter sent the trimmed title", state.calls.length === 1 && state.calls[0].title === "From Enter");
     expect("no known version means unconditional", state.calls[0].version === null);
+  });
+
+  check("switching sessions closes the editor and cannot rename the old one", () => {
+    let sends = 0;
+    const { editor, elements, state } = editorHarness(api, {
+      send: () => { sends += 1; return Promise.resolve({ outcome: "renamed", title: "X", version: 1, source: "user" }); },
+    });
+    editor.setTarget("s-1");
+    expect("editor opened for the first session", editor.begin("s-1"));
+    elements["rename-input"].value = "Stale title";
+    state.selected = "s-2";
+    editor.setTarget("s-2");
+    expect("switching closes the editor", !editor.isEditing());
+    expect("switching hides the form", elements["rename-form"].hidden === true);
+    expect("switching clears the input", elements["rename-input"].value === "");
+    expect("Enter after switching is ignored", editor.handleKey({ key: "Enter" }) === false);
+    state.selected = "s-1";
+    editor.setTarget("s-1");
+    expect("returning to the old session does not reopen the editor", !editor.isEditing());
+    expect("Enter after returning is ignored", editor.handleKey({ key: "Enter" }) === false);
+    expect("no rename was sent", sends === 0 && state.calls.length === 0);
+  });
+
+  await checkAsync("a save for a session that is no longer selected is refused before PATCH", async () => {
+    const { editor, elements, state } = editorHarness(api);
+    editor.setTarget("s-1");
+    expect("editor opened", editor.begin("s-1"));
+    // The selection changes in the window before the new session's read calls
+    // setTarget; the editor still holds the old session id.
+    state.selected = "s-2";
+    const result = await editor.save("Stale title");
+    expect("stale save refused", result.outcome === "stale-session");
+    expect("stale save made no PATCH", state.calls.length === 0);
+    expect("stale save closes the editor", !editor.isEditing());
+    expect("stale save is reported", elements["rename-state"].textContent.includes("discarded"));
   });
 
   check("the rename layer never persists a title", () => {

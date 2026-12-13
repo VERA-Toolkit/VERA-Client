@@ -55,6 +55,10 @@ has no Agent session yet and therefore no rename entry; the host refuses an
 unbound draft id instead of writing a client-local title the Agent does not
 know about.
 
+Switching to another session closes the editor and clears its input, and a save
+whose session is no longer selected is discarded before any request. The editor
+therefore cannot rename the session the user just left.
+
 The page sends `PATCH /api/sessions/{id}` with only `{"title": ...}` or, after an
 earlier rename in this page session, `{"title": ..., "expected_version": n}`.
 The host forwards it to the Agent's `PATCH /sessions/{id}` with the pinned Agent

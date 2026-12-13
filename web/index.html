@@ -548,6 +548,7 @@ const renameEditor = createSessionRenameEditor({
     return sessionTitleFromBase(sessionID);
   },
   canRename: (sessionID) => canRenameSession(sessionID),
+  isSelected: (sessionID) => sessionID === selected,
   sendRename: (sessionID, title, expectedVersion) => requestSessionRename(sessionID, title, expectedVersion),
   previewTitle: (sessionID, title) => { titleState.optimistic.set(sessionID, title); },
   clearPreview: (sessionID) => { titleState.optimistic.delete(sessionID); },
@@ -747,10 +748,21 @@ function createSessionRenameEditor(deps) {
     const form = deps.byId("rename-form");
     if (form) form.hidden = !show;
   }
+  function resetEditor(message) {
+    editing = null;
+    const input = deps.byId("rename-input");
+    if (input) input.value = "";
+    showForm(false);
+    setState(message || "");
+  }
   function setTarget(sessionID) {
+    const target = sessionID || "";
     const button = deps.byId("rename-title");
-    if (button) button.hidden = !sessionID;
-    if (!sessionID) { editing = null; showForm(false); setState(""); }
+    if (button) button.hidden = !target;
+    // Loading a different session (or no session) closes the editor and drops
+    // its input. Otherwise the still-open editor would keep the previous
+    // session id, and Enter would rename the session the user just left.
+    if (!target || (editing && editing.sessionID !== target)) resetEditor("");
   }
   function begin(sessionID) {
     if (!sessionID || !deps.canRename(sessionID)) {
@@ -767,9 +779,7 @@ function createSessionRenameEditor(deps) {
   }
   function cancel(message) {
     if (busy) return false;
-    editing = null;
-    showForm(false);
-    setState(message || "Rename cancelled.");
+    resetEditor(message || "Rename cancelled.");
     return true;
   }
   async function save(rawTitle) {
@@ -779,6 +789,13 @@ function createSessionRenameEditor(deps) {
     const problem = sessionTitleProblem(rawTitle);
     if (problem) { setState(problem); return { outcome: "invalid", error: problem }; }
     const sessionID = editing.sessionID;
+    // The editor can only rename the session it was opened for. A selection
+    // change closes the editor, but this guard also covers the async window
+    // before the new session finishes loading: never PATCH an old session id.
+    if (deps.isSelected && !deps.isSelected(sessionID)) {
+      resetEditor("That session is no longer selected; the edit was discarded.");
+      return { outcome: "stale-session" };
+    }
     const previous = editing.previous;
     const expectedVersion = deps.versionOf(sessionID);
     busy = true;
@@ -1082,6 +1099,10 @@ async function renameEntry(sessionID) {
 async function selectSession(id) {
   selected = id;
   localStorage.setItem(KEYS.selected, id);
+  // Close an open editor as soon as the selection changes. The session read is
+  // asynchronous, so without this an Enter during the read would still carry
+  // the previous session id.
+  if (id !== renameEditor.target()) renameEditor.setTarget("");
   await loadSession(id);
   renderConversation();
 }
