@@ -201,6 +201,22 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 .turn .assistant { color: var(--ink); font-size: 13.5px; line-height: 1.65; overflow-wrap: anywhere; }
 .turn .assistant.pending { color: var(--ink-2); }
 .assistant.pending::after { content: "▍"; margin-left: 2px; color: var(--accent); animation: blink 1s steps(2, start) infinite; }
+.turn .message { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 10px; margin-top: 12px; }
+.turn .meta + .message { margin-top: 0; }
+.turn .avatar {
+  width: 26px; height: 26px; border-radius: 8px; display: grid; place-items: center;
+  font-size: 10.5px; font-weight: 800; user-select: none;
+}
+.turn .avatar.user { background: var(--panel-3); color: var(--ink-2); border: 1px solid var(--line-2); }
+.turn .avatar.vera { background: linear-gradient(145deg, var(--accent), var(--accent-strong)); color: var(--accent-ink); }
+.turn .who { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; margin: 0 0 5px; font: 11px/1.4 var(--mono); color: var(--muted); }
+.turn .who .role { color: var(--ink-2); font-weight: 700; letter-spacing: .02em; }
+.turn .user-body {
+  color: var(--ink); font-size: 13.5px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere;
+  border-left: 2px solid var(--line-2); padding-left: 10px;
+}
+.turn .user-body.pending-send { color: var(--ink-2); border-left-color: var(--accent); }
+.turn .input-state { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
 .assistant > :first-child { margin-top: 0; }
 .assistant > :last-child { margin-bottom: 0; }
 .assistant p { margin: 0 0 0.7em; }
@@ -372,8 +388,8 @@ legend { padding: 0 4px; color: var(--ink-2); font-size: 12px; font-weight: 600;
       </div>
     </div>
 
-    <section class="transcript-wrap" aria-label="Assistant turns">
-      <div id="transcript" class="transcript" aria-label="Assistant turns of the selected session"></div>
+    <section class="transcript-wrap" aria-label="Conversation transcript">
+      <div id="transcript" class="transcript" aria-label="User and VERA turns of the selected session"></div>
     </section>
 
     <div id="run-controls" class="run-bar" hidden>
@@ -465,7 +481,8 @@ legend { padding: 0 4px; color: var(--ink-2); font-size: 12px; font-weight: 600;
 
     <details class="rail-note">
       <summary>How this local surface works</summary>
-      <p>Agent calls go through the local Agent development host. Health, history and review reads add zero model/tool calls; an explicit turn runs the Agent's development fake model, so its model counter may move. Streaming text is display-only until a terminal event; a run with no terminal event stays unfinished/unknown.</p>
+      <p>Agent calls go through the local Agent development host. Health, history, input-text and review reads add zero model/tool calls; an explicit turn runs the Agent's development fake model, so its model counter may move. Streaming text is display-only until a terminal event; a run with no terminal event stays unfinished/unknown.</p>
+      <p>User text is read from the Agent and shown as plain text; this page stores none of it and never renders it as Markdown or HTML. An accepted send is shown from memory until the Agent's own read returns it.</p>
       <p>Accepting records a human decision only. It does not commit, push, deploy or publish. Candidate and evidence content are stored by the Agent; this page never fetches or invents an evidence body.</p>
     </details>
   </aside>
@@ -492,6 +509,64 @@ const runs = new Map();
 // streams holds the one EventSource per open run. Switching sessions does not
 // close them and never sends a Stop.
 const streams = new Map();
+
+// TRANSCRIPT ASSOCIATION START
+// inputsBySession holds the Agent's read-only input page per session, keyed by
+// operation id. It is display state only: the page never writes it to local
+// storage and never treats it as a second authority for the text.
+const inputsBySession = new Map();
+// inputReadStateBySession records how the last input read ended, so a missing
+// user message is shown as that explicit state rather than invented.
+const inputReadStateBySession = new Map();
+// optimisticInputs holds the text this page just sent, in memory only, until
+// the Agent's own read returns the same operation id. It is never persisted.
+const optimisticInputs = new Map();
+function rememberOptimisticInput(sessionID, operationID, text) {
+  if (!sessionID || !operationID) return;
+  optimisticInputs.set(operationID, {
+    operation_id: operationID,
+    session_id: sessionID,
+    text: text,
+    state: "accepted",
+    created_at: new Date().toISOString(),
+    source: "local-send"
+  });
+}
+// inputFor prefers the Agent's entry for an operation id; the in-memory
+// optimistic copy is only a fallback until that read returns it. This is the
+// by-operation-id dedupe: one turn, one user bubble.
+function inputFor(sessionID, operationID) {
+  if (!operationID) return null;
+  const listed = inputsBySession.get(sessionID);
+  if (listed && listed.has(operationID)) return listed.get(operationID);
+  const optimistic = optimisticInputs.get(operationID);
+  return optimistic && optimistic.session_id === sessionID ? optimistic : null;
+}
+// associatedInputIDs is the set of input operation ids a durable turn row or a
+// live run already names, so an optimistic bubble is not shown twice.
+function associatedInputIDs(turns, liveRuns) {
+  const ids = new Set();
+  for (const record of turns) {
+    const turn = record.turn || {};
+    if (turn.input_operation_id) ids.add(turn.input_operation_id);
+  }
+  for (const run of liveRuns) if (run.inputOperationId) ids.add(run.inputOperationId);
+  return ids;
+}
+// pendingInputsFor returns the accepted inputs of one session that no turn or
+// live run references yet, oldest first. The Agent's read wins when it already
+// lists the operation id; the in-memory copy is only the fallback until it does.
+function pendingInputsFor(sessionID, turns, liveRuns) {
+  const associated = associatedInputIDs(turns, liveRuns);
+  const listed = inputsBySession.get(sessionID);
+  const out = [];
+  for (const input of optimisticInputs.values()) {
+    if (input.session_id !== sessionID || associated.has(input.operation_id)) continue;
+    out.push((listed && listed.get(input.operation_id)) || input);
+  }
+  return out.sort((a, b) => (a.created_at < b.created_at ? -1 : 1));
+}
+// TRANSCRIPT ASSOCIATION END
 
 function newOperationId() {
   if (crypto.randomUUID) return crypto.randomUUID();
@@ -566,7 +641,7 @@ async function loadSession(id) {
       const refused = session.last_refusal ? " Last attempt was refused: " + session.last_refusal + "." : "";
       byId("selected-state").textContent = "Draft " + session.title + " (" + session.session_id + ", created " + session.created_at + ") — send the first input to start this session." + refused;
       renderInputs(body.local);
-      await loadHistory(selected);
+      await refreshSessionReads(selected);
       return;
     }
     byId("selected-state").textContent = "Selected " + session.title + " (" + session.session_id + ", created " + session.created_at + ")";
@@ -581,7 +656,7 @@ async function loadSession(id) {
     byId("selected-state").textContent = "Session " + id + ": " + (body.outcome || "unknown outcome") + (body.detail ? " — " + body.detail : "");
     renderInputs(body.local);
   }
-  await loadHistory(selected);
+  await refreshSessionReads(selected);
 }
 function renderUnresolved(records, error) {
   const list = byId("unresolved");
@@ -740,16 +815,17 @@ async function sendInput(event) {
         localStorage.setItem(KEYS.selected, selected);
       }
     }
+    const acceptedInput = (body.outcome === "accepted" || body.outcome === "replayed") ? inputOperationID(body) : "";
+    // Optimistic user bubble: the accepted text is remembered in memory only,
+    // keyed by the Agent's operation id, until the Agent's read returns it.
+    if (acceptedInput) rememberOptimisticInput(selected, acceptedInput, pending.content_text);
     if (body.outcome === "accepted" || body.outcome === "replayed" || body.outcome === "refused") {
       writePendingInput(null);
       if (body.outcome === "accepted" || body.outcome === "replayed") byId("text").value = "";
     }
     await loadSession(selected);
     await loadList();
-    if (body.outcome === "accepted" || body.outcome === "replayed") {
-      const acceptedInput = inputOperationID(body);
-      if (acceptedInput) await startTurn(selected, acceptedInput, null);
-    }
+    if (acceptedInput) await startTurn(selected, acceptedInput, null);
   } catch (error) {
     byId("send-state").textContent = "Request failed before a state was read: " + error.message + ". Operation " + pending.operation_id + " is kept and reused on the next attempt.";
   } finally {
@@ -776,6 +852,7 @@ async function startTurn(sessionID, acceptedInputOperationID, existingOperationI
       writePendingTurn(null);
       const turn = body.turn || {};
       const run = ensureRun(turn.run_id, sessionID, turn.turn_id);
+      run.inputOperationId = acceptedInputOperationID;
       run.state = turn.state || "turn-started";
       byId("turn-state").textContent = "Turn " + turn.turn_id + " (" + body.outcome + ") references input " + turn.input_operation_id + " and run " + turn.run_id + ". Subscribing to the run's event stream…";
       openRunStream(turn.run_id, sessionID, 0);
@@ -808,6 +885,45 @@ function ensureRun(runID, sessionID, turnID) {
   }
   if (turnID) run.turnId = turnID;
   return run;
+}
+// loadInputs reads the Agent's admitted input page for one session. The text is
+// display-only: it is never written to local storage or the client store, and a
+// failed read is recorded as that explicit state, never as an empty page.
+async function loadInputs(sessionID) {
+  if (!sessionID) { inputReadStateBySession.delete(sessionID); return; }
+  inputReadStateBySession.set(sessionID, "loading");
+  try {
+    const { status, body } = await api("/api/sessions/" + encodeURIComponent(sessionID) + "/inputs?limit=50");
+    if (body.outcome === "listed") {
+      const listed = new Map();
+      for (const input of Array.isArray(body.inputs) ? body.inputs : []) {
+        if (input && typeof input.operation_id === "string" && input.operation_id) listed.set(input.operation_id, input);
+      }
+      inputsBySession.set(sessionID, listed);
+      inputReadStateBySession.set(sessionID, "listed");
+      return;
+    }
+    inputsBySession.delete(sessionID);
+    if (body.outcome === "refused") {
+      inputReadStateBySession.set(sessionID, "refused/" + refusalText(body.refusal));
+      return;
+    }
+    if (body.outcome === "gap") {
+      const gap = body.gap || {};
+      inputReadStateBySession.set(sessionID, "gap/" + (gap.reason || "unknown") + "/" + (gap.scope || "session"));
+      return;
+    }
+    inputReadStateBySession.set(sessionID, "unknown/" + (body.stage || "unreadable") + " (status " + status + ")");
+  } catch (error) {
+    inputsBySession.delete(sessionID);
+    inputReadStateBySession.set(sessionID, "request-failed");
+  }
+}
+// refreshSessionReads reads the user side and the assistant side before one
+// render, so a turn and the input it references are drawn together.
+async function refreshSessionReads(sessionID) {
+  await loadInputs(sessionID);
+  await loadHistory(sessionID);
 }
 async function loadHistory(sessionID) {
   if (!sessionID) { renderConversation(); return; }
@@ -849,6 +965,8 @@ function renderConversation() {
     return;
   }
   const turns = historyBySession.get(selected) || [];
+  const liveRuns = runsForSelected();
+  const inputRead = inputReadStateBySession.get(selected) || "not-read";
   const seenRuns = new Set();
   for (const record of turns) {
     const turn = record.turn || {};
@@ -863,14 +981,16 @@ function renderConversation() {
     }
     if (!text && live) { text = live.text; streaming = !live.terminal; }
     if (!text && !live && turn.state && !isTerminalState(turn.state)) { streaming = true; }
-    transcript.append(renderTurn(turn, text, streaming));
+    transcript.append(renderTurn(turn, text, streaming, inputFor(selected, turn.input_operation_id), inputRead));
   }
-  for (const run of runs.values()) {
-    if (run.sessionId !== selected || seenRuns.has(run.runId)) continue;
-    const turn = { turn_id: run.turnId || "(pending)", run_id: run.runId, session_id: run.sessionId, input_operation_id: "", state: run.state };
-    transcript.append(renderTurn(turn, run.text, !run.terminal));
+  for (const run of liveRuns) {
+    if (seenRuns.has(run.runId)) continue;
+    const turn = { turn_id: run.turnId || "(pending)", run_id: run.runId, session_id: run.sessionId, input_operation_id: run.inputOperationId || "", state: run.state };
+    transcript.append(renderTurn(turn, run.text, !run.terminal, inputFor(selected, run.inputOperationId), inputRead));
   }
-  if (turns.length === 0 && !runsForSelected().length) {
+  const pendingUsers = pendingInputsFor(selected, turns, liveRuns);
+  for (const input of pendingUsers) transcript.append(renderPendingUser(input));
+  if (turns.length === 0 && liveRuns.length === 0 && pendingUsers.length === 0) {
     const empty = document.createElement("p");
     empty.className = "state";
     empty.textContent = "No turns yet. Send an input to start one.";
@@ -1119,25 +1239,127 @@ function renderMarkdown(text) {
   return markdownBlocks(source.replace(/\r\n?/g, "\n").split("\n"));
 }
 // MARKDOWN RENDERER END
-function renderTurn(turn, text, streaming) {
+// TRANSCRIPT RENDERER START
+// A turn is rendered as two explicit sides. The user side is the plain text the
+// Agent admitted for this turn's input_operation_id: it is assigned with
+// textContent, never parsed as Markdown or HTML, so a user message cannot become
+// markup. The assistant side keeps the existing safe Markdown renderer. A
+// missing input is shown as an explicit state, never invented locally.
+function turnInputText(input) {
+  if (!input || !input.content) return "";
+  return input.content.kind === "body" && typeof input.content.text === "string" ? input.content.text : "";
+}
+function turnInputMeta(input) {
+  if (!input || (!input.state && !input.created_at)) return "";
+  return (input.state || "unknown") + " · " + (input.created_at || "unknown time");
+}
+function turnUserBody(input) {
+  const text = turnInputText(input);
+  if (text) return text;
+  if (input && input.content && input.content.kind === "reference") {
+    return "Reference: " + (input.content.ref || "no reference");
+  }
+  return "";
+}
+function turnMessage(role, avatar, stateText) {
+  const message = document.createElement("div");
+  message.className = "message " + (role === "user" ? "user" : "vera");
+  const avatarElement = document.createElement("span");
+  avatarElement.className = "avatar " + (role === "user" ? "user" : "vera");
+  avatarElement.setAttribute("aria-hidden", "true");
+  avatarElement.textContent = avatar;
+  message.append(avatarElement);
+  const column = document.createElement("div");
+  const who = document.createElement("p");
+  who.className = "who";
+  const roleLabel = document.createElement("span");
+  roleLabel.className = "role";
+  roleLabel.textContent = role === "user" ? "You" : "VERA";
+  who.append(roleLabel);
+  if (stateText) {
+    const stateLabel = document.createElement("span");
+    stateLabel.textContent = stateText;
+    who.append(stateLabel);
+  }
+  column.append(who);
+  message.append(column);
+  return { message, column };
+}
+function renderUserMessage(input, inputState) {
+  const built = turnMessage("user", "Y", turnInputMeta(input));
+  const body = turnUserBody(input);
+  if (body) {
+    const bubble = document.createElement("div");
+    bubble.className = "user-body" + (input && input.source === "local-send" ? " pending-send" : "");
+    bubble.textContent = body;
+    built.column.append(bubble);
+    if (input && input.source === "local-send") {
+      const note = document.createElement("p");
+      note.className = "input-state";
+      note.textContent = "Sent from this page; the Agent read-back has not returned this text yet.";
+      built.column.append(note);
+    }
+    return built.message;
+  }
+  const missing = document.createElement("p");
+  missing.className = "input-state";
+  missing.textContent = inputState === "listed"
+    ? "The Agent listed no input content for this turn (operation " + ((input && input.operation_id) || "unknown") + ")."
+    : "User input unavailable: input read " + (inputState || "not-read") + ".";
+  built.column.append(missing);
+  return built.message;
+}
+function renderAssistantMessage(text, streaming) {
+  if (!text && !streaming) {
+    const built = turnMessage("assistant", "V", "no text recorded");
+    const empty = document.createElement("p");
+    empty.className = "input-state";
+    empty.textContent = "No assistant text was recorded for this turn.";
+    built.column.append(empty);
+    return built.message;
+  }
+  const built = turnMessage("assistant", "V", streaming ? "streaming" : "completed");
+  const body = document.createElement("div");
+  body.className = "assistant" + (streaming ? " pending" : "");
+  if (text) {
+    for (const node of renderMarkdown(text)) body.append(node);
+  } else {
+    body.textContent = "waiting for assistant text…";
+  }
+  built.column.append(body);
+  return built.message;
+}
+function renderTurn(turn, text, streaming, input, inputState) {
   const article = document.createElement("article");
   article.className = "turn";
   const meta = document.createElement("p");
   meta.className = "meta";
   meta.textContent = "turn " + (turn.turn_id || "?") + " · run " + (turn.run_id || "?") + " · input " + (turn.input_operation_id || "?") + " · " + (turn.state || "unknown");
   article.append(meta);
-  if (text || streaming) {
-    const body = document.createElement("div");
-    body.className = "assistant" + (streaming ? " pending" : "");
-    if (text) {
-      for (const node of renderMarkdown(text)) body.append(node);
-    } else {
-      body.textContent = "waiting for assistant text…";
-    }
-    article.append(body);
-  }
+  const userInput = input || (turn.input_operation_id ? { operation_id: turn.input_operation_id } : null);
+  article.append(renderUserMessage(userInput, inputState === undefined ? "not-read" : inputState));
+  article.append(renderAssistantMessage(text, streaming));
   return article;
 }
+// renderPendingUser shows an accepted input whose assistant turn is not recorded
+// yet. It is drawn from memory only; the Agent's read replaces it by operation
+// id, so the bubble never appears twice.
+function renderPendingUser(input) {
+  const article = document.createElement("article");
+  article.className = "turn pending-user";
+  const meta = document.createElement("p");
+  meta.className = "meta";
+  meta.textContent = "input " + (input.operation_id || "?") + " · accepted · waiting for the assistant turn";
+  article.append(meta);
+  const content = input.content || { kind: "body", text: input.text || "" };
+  article.append(renderUserMessage({ operation_id: input.operation_id, state: input.state, created_at: input.created_at, source: input.source, content }, "listed"));
+  const note = document.createElement("p");
+  note.className = "input-state";
+  note.textContent = "Accepted; the Agent has not recorded an assistant turn for this input yet. No new request was sent.";
+  article.append(note);
+  return article;
+}
+// TRANSCRIPT RENDERER END
 function openRunStream(runID, sessionID, afterSeq) {
   if (!runID || streams.has(runID)) return;
   const run = ensureRun(runID, sessionID, "");
@@ -1182,7 +1404,7 @@ function handleRunEvent(runID, name, event) {
       if (run.state === "completed") byId("stop-state").textContent = "";
       byId("conversation-state").textContent = "Run " + runID + " ended as " + run.state + "; reading durable history.";
     }
-    loadHistory(run.sessionId);
+    refreshSessionReads(run.sessionId);
     loadList();
   }
   renderConversation();
@@ -1200,7 +1422,7 @@ function handleStreamError(runID) {
   run.state = "unknown";
   run.terminal = true;
   closeStream(runID);
-  loadHistory(run.sessionId);
+  refreshSessionReads(run.sessionId);
   renderConversation();
 }
 function closeStream(runID) {
@@ -1213,6 +1435,7 @@ function resumeLatestActiveTurn(sessionID) {
     const turn = turns[i].turn || {};
     if (turn.run_id && turn.state && !isTerminalState(turn.state)) {
       const run = ensureRun(turn.run_id, sessionID, turn.turn_id);
+      run.inputOperationId = turn.input_operation_id || "";
       run.state = turn.state;
       openRunStream(turn.run_id, sessionID, 0);
       return;
@@ -1242,12 +1465,12 @@ async function stopRun() {
       run.terminal = true;
       closeStream(run.runId);
       byId("stop-state").textContent = "Stopped (200). The run's terminal state is stopped.";
-      await loadHistory(run.sessionId);
+      await refreshSessionReads(run.sessionId);
       return;
     }
     if (body.outcome === "already-finished") {
       byId("stop-state").textContent = "Already finished (200). The run was terminal before this Stop; its history was not rewritten.";
-      await loadHistory(run.sessionId);
+      await refreshSessionReads(run.sessionId);
       return;
     }
     if (body.outcome === "stop-unknown") {

@@ -111,3 +111,14 @@
   health, history and stream reads are zero-call, while an explicit turn runs
   the Agent's development fake model and may move its counter; no real provider
   or tool is called.
+- Added the two-sided transcript. The local host proxies the Agent's
+  `GET /sessions/{id}/inputs` as a same-origin, read-only
+  `GET /api/sessions/{id}/inputs` (default 50, capped at 200, agent instance id
+  forwarded, input array passed through verbatim). The page labels each turn's
+  user side `You` with the Agent's plain text, state and time, and keeps the
+  `VERA` Markdown answer, with the turn/run/input summary retained. An accepted
+  send is shown immediately from an in-memory copy only; the Agent's read
+  replaces it by `operation_id`, so a turn has one user bubble and a refresh
+  rebuilds from the Agent. A refused, gapped or failed input read is that
+  explicit state, never an empty transcript or another scope's text; no input
+  body is written to the client store. The read adds no model or tool call.

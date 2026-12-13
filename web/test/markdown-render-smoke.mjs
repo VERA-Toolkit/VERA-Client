@@ -81,7 +81,7 @@ function slice(page, startNeedle, endNeedle) {
 export function runMarkdownRenderSmoke() {
   const page = readFileSync(pagePath, "utf8");
   const rendererSource = slice(page, "// MARKDOWN RENDERER START", "// MARKDOWN RENDERER END");
-  const turnSource = slice(page, "function renderTurn(", "\nfunction openRunStream(");
+  const turnSource = slice(page, "// TRANSCRIPT RENDERER START", "// TRANSCRIPT RENDERER END");
   const factory = new Function(
     "document",
     rendererSource + "\n" + turnSource + "\nreturn { renderMarkdown, renderTurn };",

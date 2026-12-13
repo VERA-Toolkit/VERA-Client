@@ -17,6 +17,7 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runMarkdownRenderSmoke } from "./markdown-render-smoke.mjs";
+import { runTranscriptRenderSmoke } from "./render-transcript-smoke.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pagePath = resolve(here, "..", "..", "web", "index.html");
@@ -184,6 +185,10 @@ check("empty full record", emptyFull, ["No evidence was recorded with this decis
 // gate; run it here so `scripts/check.sh` keeps a single render-smoke entry.
 const markdown = runMarkdownRenderSmoke();
 failures.push(...markdown.failures);
+// The two-sided transcript renderer also lives in the same page; executing it
+// here keeps the gate single-entry without a second check step.
+const transcript = runTranscriptRenderSmoke();
+failures.push(...transcript.failures);
 
 if (failures.length > 0) {
   console.error("RENDER_SMOKE_FAIL (" + failures.length + " failure(s))");
@@ -192,3 +197,4 @@ if (failures.length > 0) {
 }
 console.log("RENDER_CHECK_PASS (full, summary, stale, empty evidence)");
 console.log("MARKDOWN_RENDER_CHECK_PASS (" + markdown.cases + " cases)");
+console.log("TRANSCRIPT_RENDER_CHECK_PASS (" + transcript.cases + " cases)");

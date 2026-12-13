@@ -22,3 +22,20 @@ is `http`/`https`. The renderer builds DOM elements and text nodes; it never
 parses raw HTML (`<script>` stays visible text), and a link with any other
 scheme stays literal text. Partial streaming Markdown is rendered as far as it
 is well formed instead of failing.
+
+The transcript shows both sides of every turn. A user message is the text the
+Agent admitted for that turn's `input_operation_id`, read through the
+same-origin `GET /api/sessions/{id}/inputs` proxy (the Agent's
+`GET /sessions/{id}/inputs`), and rendered as plain text under a `You` label:
+user text is assigned with `textContent` and never parsed as Markdown or HTML.
+The assistant side keeps the Markdown renderer above under a `VERA` label, and
+each turn still carries its turn/run/input summary.
+
+The proxy is read-only and adds zero model or tool calls. It never writes,
+caches or returns an input body from client storage; a refused, gapped or failed
+read keeps that explicit state and is never shown as an empty transcript or as
+another scope's text. An input the page just sent is shown immediately from an
+in-memory copy only (the accepted receipt is not an assistant answer). When the
+Agent's input read returns the same operation id, that copy is replaced by the
+Agent's text, so a turn has one user bubble and a refresh always shows the
+Agent's copy.
