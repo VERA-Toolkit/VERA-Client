@@ -198,9 +198,45 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 .transcript > .state { color: var(--faint); font-size: 13px; text-align: center; padding: 60px 0; }
 .turn { border: 1px solid var(--line); border-radius: var(--radius); background: rgba(22, 28, 38, .55); padding: 13px 15px; }
 .turn .meta { font: 10.5px/1.4 var(--mono); color: var(--faint); margin-bottom: 8px; word-break: break-word; }
-.turn .assistant { color: var(--ink); white-space: pre-wrap; font-size: 13.5px; line-height: 1.65; }
+.turn .assistant { color: var(--ink); font-size: 13.5px; line-height: 1.65; overflow-wrap: anywhere; }
 .turn .assistant.pending { color: var(--ink-2); }
 .assistant.pending::after { content: "▍"; margin-left: 2px; color: var(--accent); animation: blink 1s steps(2, start) infinite; }
+.assistant > :first-child { margin-top: 0; }
+.assistant > :last-child { margin-bottom: 0; }
+.assistant p { margin: 0 0 0.7em; }
+.assistant h1, .assistant h2, .assistant h3, .assistant h4, .assistant h5, .assistant h6 {
+  margin: 1em 0 0.45em; line-height: 1.3; font-weight: 700; color: #f3f6fb;
+}
+.assistant h1 { font-size: 1.45em; }
+.assistant h2 { font-size: 1.26em; }
+.assistant h3 { font-size: 1.12em; }
+.assistant h4, .assistant h5, .assistant h6 { font-size: 1em; }
+.assistant ul, .assistant ol { margin: 0 0 0.7em; padding-left: 1.45em; }
+.assistant li { margin: 0.18em 0; }
+.assistant li > p { margin: 0; }
+.assistant code {
+  font: 0.9em/1.5 var(--mono); color: #e7ecf3;
+  background: rgba(122, 162, 255, 0.1); border: 1px solid var(--line);
+  border-radius: 5px; padding: 1px 5px;
+}
+.assistant pre {
+  margin: 0 0 0.8em; padding: 10px 12px; max-width: 100%; overflow-x: auto;
+  background: #0b0f16; border: 1px solid var(--line); border-radius: 8px;
+}
+.assistant pre code {
+  display: block; background: none; border: 0; border-radius: 0; padding: 0;
+  font: 12px/1.55 var(--mono); white-space: pre;
+}
+.assistant blockquote {
+  margin: 0 0 0.7em; padding: 0.1em 0 0.1em 12px;
+  border-left: 3px solid var(--line-2); color: var(--ink-2);
+}
+.assistant blockquote > :last-child { margin-bottom: 0; }
+.assistant a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.assistant a:hover { color: #a9c4ff; }
+.assistant strong { color: #ffffff; font-weight: 700; }
+.assistant em { font-style: italic; }
+.assistant hr { margin: 1em 0; border: 0; border-top: 1px solid var(--line-2); }
 @keyframes blink { 50% { opacity: .2; } }
 .run-bar { display: flex; align-items: center; gap: 10px; padding: 8px 24px; border-top: 1px solid var(--line); background: rgba(22,28,38,.5); }
 .run-bar .status { font-size: 12px; color: var(--muted); }
@@ -861,6 +897,228 @@ function runsForSelected() {
 function isTerminalState(state) {
   return state === "completed" || state === "stopped" || state === "failed" || state === "unknown";
 }
+// MARKDOWN RENDERER START (web/test/markdown-render-smoke.mjs slices this block)
+// renderMarkdown turns assistant text into DOM nodes for a small Markdown
+// subset. It never interprets raw HTML: every character of the source either
+// becomes a text node or is consumed by a rule that builds its own element.
+// Only http(s) targets become links. A partial streaming document is rendered
+// as far as it is well formed instead of throwing.
+const MARKDOWN_HTTP_HREF = /^https?:\/\//i;
+function markdownElement(tag, className) {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  return element;
+}
+function markdownLinkHref(target) {
+  // Trim first, then require the scheme and forbid whitespace/control bytes, so
+  // "javascript:", "data:", "file:" and their case/whitespace variants stay text.
+  const href = String(target || "").trim();
+  if (!MARKDOWN_HTTP_HREF.test(href)) return "";
+  if (/[\u0000-\u0020\u007f]/.test(href)) return "";
+  return href;
+}
+function markdownDelimited(text, start, marker, tag) {
+  const close = text.indexOf(marker, start + marker.length);
+  if (close < 0) return null;
+  const content = text.slice(start + marker.length, close);
+  if (!content || !content.trim()) return null;
+  const element = markdownElement(tag);
+  for (const node of markdownInlineNodes(content)) element.append(node);
+  return { node: element, end: close + marker.length };
+}
+function markdownInlineNodes(text) {
+  const nodes = [];
+  let buffer = "";
+  let index = 0;
+  const flush = () => {
+    if (buffer) { nodes.push(document.createTextNode(buffer)); buffer = ""; }
+  };
+  while (index < text.length) {
+    const rest = text.slice(index);
+    if (rest.startsWith("`")) {
+      let ticks = 0;
+      while (text[index + ticks] === "`") ticks += 1;
+      const marker = "`".repeat(ticks);
+      const close = text.indexOf(marker, index + ticks);
+      if (close > index + ticks) {
+        flush();
+        const code = markdownElement("code");
+        code.textContent = text.slice(index + ticks, close);
+        nodes.push(code);
+        index = close + ticks;
+        continue;
+      }
+      buffer += text.slice(index, index + ticks);
+      index += ticks;
+      continue;
+    }
+    if (rest.startsWith("**")) {
+      const strong = markdownDelimited(text, index, "**", "strong");
+      if (strong) { flush(); nodes.push(strong.node); index = strong.end; continue; }
+      buffer += "**";
+      index += 2;
+      continue;
+    }
+    if (rest.startsWith("*")) {
+      const emphasis = markdownDelimited(text, index, "*", "em");
+      if (emphasis) { flush(); nodes.push(emphasis.node); index = emphasis.end; continue; }
+      buffer += "*";
+      index += 1;
+      continue;
+    }
+    if (rest.startsWith("[")) {
+      const match = /^\[([^\]\n]+)\]\(([^)\s]+)\)/.exec(rest);
+      if (match) {
+        const href = markdownLinkHref(match[2]);
+        if (href) {
+          flush();
+          const link = markdownElement("a");
+          link.setAttribute("href", href);
+          link.setAttribute("target", "_blank");
+          link.setAttribute("rel", "noopener noreferrer");
+          for (const node of markdownInlineNodes(match[1])) link.append(node);
+          nodes.push(link);
+        } else {
+          buffer += match[0];
+        }
+        index += match[0].length;
+        continue;
+      }
+    }
+    buffer += text[index];
+    index += 1;
+  }
+  flush();
+  return nodes;
+}
+function markdownAppendInline(target, text) {
+  for (const node of markdownInlineNodes(text)) target.append(node);
+}
+function markdownFenceStart(line) {
+  const match = /^ {0,3}(`{3,}|~{3,})[ \t]*([^`\s]*)[ \t]*$/.exec(line);
+  if (!match) return null;
+  return { marker: match[1][0], length: match[1].length, info: match[2] || "" };
+}
+function markdownFenceEnd(line, fence) {
+  const match = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+  return Boolean(match && match[1][0] === fence.marker && match[1].length >= fence.length);
+}
+function markdownThematicBreak(line) {
+  return /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/.test(line);
+}
+function markdownUnorderedItem(line) {
+  const match = /^ {0,3}[-*+][ \t]+(.*)$/.exec(line);
+  return match ? match[1] : null;
+}
+function markdownOrderedItem(line) {
+  const match = /^ {0,3}\d{1,9}[.)][ \t]+(.*)$/.exec(line);
+  return match ? match[1] : null;
+}
+function markdownStartsBlock(line) {
+  if (markdownFenceStart(line)) return true;
+  if (/^ {0,3}(#{1,6})(?:[ \t]+|$)/.test(line)) return true;
+  if (markdownThematicBreak(line)) return true;
+  if (/^ {0,3}>/.test(line)) return true;
+  return markdownUnorderedItem(line) !== null || markdownOrderedItem(line) !== null;
+}
+function markdownList(lines, start, ordered) {
+  const list = markdownElement(ordered ? "ol" : "ul");
+  let index = start;
+  while (index < lines.length) {
+    const content = ordered ? markdownOrderedItem(lines[index]) : markdownUnorderedItem(lines[index]);
+    if (content === null) break;
+    const item = markdownElement("li");
+    markdownAppendInline(item, content.trim());
+    index += 1;
+    // Indented continuation lines belong to the current item; a nested list is
+    // deliberately flattened instead of guessed at.
+    while (index < lines.length && /^[ \t]{2,}\S/.test(lines[index])) {
+      const nested = markdownUnorderedItem(lines[index]) !== null || markdownOrderedItem(lines[index]) !== null;
+      if (nested) break;
+      item.append(markdownElement("br"));
+      markdownAppendInline(item, lines[index].trim());
+      index += 1;
+    }
+    list.append(item);
+  }
+  return { node: list, next: index };
+}
+function markdownBlocks(lines) {
+  const nodes = [];
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index];
+    if (!line.trim()) { index += 1; continue; }
+    const fence = markdownFenceStart(line);
+    if (fence) {
+      let end = index + 1;
+      while (end < lines.length && !markdownFenceEnd(lines[end], fence)) end += 1;
+      const pre = markdownElement("pre");
+      const code = markdownElement("code");
+      const language = fence.info.replace(/[^A-Za-z0-9_+#.-]/g, "");
+      if (language) code.className = "language-" + language;
+      code.textContent = lines.slice(index + 1, end).join("\n");
+      pre.append(code);
+      nodes.push(pre);
+      index = end < lines.length ? end + 1 : end;
+      continue;
+    }
+    const heading = /^ {0,3}(#{1,6})(?:[ \t]+(.*))?$/.exec(line);
+    if (heading) {
+      const element = markdownElement("h" + heading[1].length);
+      markdownAppendInline(element, (heading[2] || "").replace(/[ \t]+#+[ \t]*$/, "").trim());
+      nodes.push(element);
+      index += 1;
+      continue;
+    }
+    if (markdownThematicBreak(line)) {
+      nodes.push(markdownElement("hr"));
+      index += 1;
+      continue;
+    }
+    if (/^ {0,3}>/.test(line)) {
+      const quoted = [];
+      while (index < lines.length) {
+        const match = /^ {0,3}>[ \t]?(.*)$/.exec(lines[index]);
+        if (!match) break;
+        quoted.push(match[1]);
+        index += 1;
+      }
+      const quote = markdownElement("blockquote");
+      for (const node of markdownBlocks(quoted)) quote.append(node);
+      nodes.push(quote);
+      continue;
+    }
+    const unordered = markdownUnorderedItem(line);
+    const ordered = unordered === null ? markdownOrderedItem(line) : null;
+    if (unordered !== null || ordered !== null) {
+      const built = markdownList(lines, index, ordered !== null);
+      nodes.push(built.node);
+      index = built.next;
+      continue;
+    }
+    // Paragraph: single newlines are preserved as <br> so plain-text answers
+    // keep every line break instead of being reflowed into one paragraph.
+    const paragraphLines = [];
+    while (index < lines.length && lines[index].trim() && !markdownStartsBlock(lines[index])) {
+      paragraphLines.push(lines[index].trim());
+      index += 1;
+    }
+    const paragraph = markdownElement("p");
+    paragraphLines.forEach((paragraphLine, lineIndex) => {
+      if (lineIndex > 0) paragraph.append(markdownElement("br"));
+      markdownAppendInline(paragraph, paragraphLine);
+    });
+    nodes.push(paragraph);
+  }
+  return nodes;
+}
+function renderMarkdown(text) {
+  const source = typeof text === "string" ? text : "";
+  if (!source) return [];
+  return markdownBlocks(source.replace(/\r\n?/g, "\n").split("\n"));
+}
+// MARKDOWN RENDERER END
 function renderTurn(turn, text, streaming) {
   const article = document.createElement("article");
   article.className = "turn";
@@ -871,7 +1129,11 @@ function renderTurn(turn, text, streaming) {
   if (text || streaming) {
     const body = document.createElement("div");
     body.className = "assistant" + (streaming ? " pending" : "");
-    body.textContent = text || "waiting for assistant text…";
+    if (text) {
+      for (const node of renderMarkdown(text)) body.append(node);
+    } else {
+      body.textContent = "waiting for assistant text…";
+    }
     article.append(body);
   }
   return article;
