@@ -121,4 +121,10 @@
   replaces it by `operation_id`, so a turn has one user bubble and a refresh
   rebuilds from the Agent. A refused, gapped or failed input read is that
   explicit state, never an empty transcript or another scope's text; no input
-  body is written to the client store. The read adds no model or tool call.
+  body is written to the client store, and a malformed `listed` page fails
+  closed. The only client-side input text is the pre-existing retry slot for a
+  send with no terminal answer yet: it is cleared on accepted/replayed/refused
+  and never used to render the transcript. A body the Agent marks truncated is
+  shown with a truncation note, and an admitted input whose turn is not in the
+  loaded history is shown with an explicit no-turn note. The read adds no model
+  or tool call.

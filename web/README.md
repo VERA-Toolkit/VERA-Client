@@ -31,11 +31,17 @@ user text is assigned with `textContent` and never parsed as Markdown or HTML.
 The assistant side keeps the Markdown renderer above under a `VERA` label, and
 each turn still carries its turn/run/input summary.
 
-The proxy is read-only and adds zero model or tool calls. It never writes,
-caches or returns an input body from client storage; a refused, gapped or failed
-read keeps that explicit state and is never shown as an empty transcript or as
-another scope's text. An input the page just sent is shown immediately from an
-in-memory copy only (the accepted receipt is not an assistant answer). When the
-Agent's input read returns the same operation id, that copy is replaced by the
-Agent's text, so a turn has one user bubble and a refresh always shows the
-Agent's copy.
+The proxy is read-only and adds zero model or tool calls. The transcript does not
+persist what it reads: the Agent's input bodies are held in memory for display,
+and a refused, gapped or failed read keeps that explicit state instead of an
+empty transcript or another scope's text. An input the page just sent is shown
+immediately from an in-memory copy only (the accepted receipt is not an assistant
+answer); when the Agent's input read returns the same operation id, that copy is
+replaced by the Agent's text, so a turn has one user bubble and a refresh always
+shows the Agent's copy.
+
+The one client-side copy of input text is the pre-existing retry slot for a send
+that has no terminal answer yet (`not-sent` or `unknown`). That text stays in
+browser local storage so a retry reuses the same operation id without retyping.
+It is cleared as soon as the answer is `accepted`, `replayed` or `refused`, and it
+is never used to render the transcript: history always comes from the Agent.

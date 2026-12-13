@@ -90,7 +90,7 @@ export function runTranscriptRenderSmoke() {
   const factory = new Function(
     "document",
     markdownSource + "\n" + associationSource + "\n" + rendererSource +
-      "\nreturn { renderTurn, renderPendingUser, inputFor, associatedInputIDs, pendingInputsFor, rememberOptimisticInput, inputsBySession, optimisticInputs };",
+      "\nreturn { renderTurn, renderUnassociatedInput, inputFor, associatedInputIDs, looseInputsFor, inputPageFrom, terminalInputAnswer, rememberOptimisticInput, inputsBySession, optimisticInputs };",
   );
   const api = factory(fakeDocument());
 
@@ -161,6 +161,23 @@ export function runTranscriptRenderSmoke() {
     expect("reference is not fetched", byTag(turn, "a").length === 0);
   });
 
+  check("a truncated input says so instead of looking complete", () => {
+    const turn = api.renderTurn(
+      turnDoc,
+      "ok",
+      false,
+      {
+        operation_id: "input-1",
+        state: "accepted",
+        content: { kind: "body", text: "long body…", truncated: true },
+      },
+      "listed",
+    );
+    const userBody = byClass(turn, "user-body")[0];
+    expect("truncated text still shown", userBody?.textContent === "long body…");
+    expect("truncation marker", turn.textContent.includes("The Agent truncated this input at its display bound"));
+  });
+
   check("a missing input is an explicit state, never fabricated", () => {
     const refused = api.renderTurn(turnDoc, "ok", false, null, "refused/denied/access_expired");
     expect("refused state", refused.textContent.includes("User input unavailable: input read refused/denied/access_expired"));
@@ -194,11 +211,11 @@ export function runTranscriptRenderSmoke() {
     const optimistic = api.optimisticInputs.get("input-1");
     expect("optimistic marker", optimistic?.source === "local-send");
     const withTurn = [{ turn: { input_operation_id: "input-1" } }];
-    expect("turn association hides the pending bubble", api.pendingInputsFor("s-1", withTurn, []).length === 0);
+    expect("turn association hides the pending bubble", api.looseInputsFor("s-1", withTurn, []).length === 0);
     const withRun = [{ inputOperationId: "input-1" }];
-    expect("live-run association hides the pending bubble", api.pendingInputsFor("s-1", [], withRun).length === 0);
-    expect("unreferenced input stays pending", api.pendingInputsFor("s-1", [], []).length === 1);
-    expect("another session sees nothing", api.pendingInputsFor("s-2", [], []).length === 0);
+    expect("live-run association hides the pending bubble", api.looseInputsFor("s-1", [], withRun).length === 0);
+    expect("unreferenced input stays pending", api.looseInputsFor("s-1", [], []).length === 1);
+    expect("another session sees nothing", api.looseInputsFor("s-2", [], []).length === 0);
     expect("another session cannot read the optimistic text", api.inputFor("s-2", "input-1") === null);
     api.inputsBySession.set("s-1", new Map([["input-1", {
       operation_id: "input-1",
@@ -209,22 +226,59 @@ export function runTranscriptRenderSmoke() {
     expect("Agent text wins over the optimistic copy", chosen?.content?.text === "agent text");
   });
 
+  check("an Agent-listed input without a turn stays visible after refresh", () => {
+    api.optimisticInputs.clear();
+    api.inputsBySession.clear();
+    api.inputsBySession.set("s-1", new Map([["input-9", {
+      operation_id: "input-9",
+      state: "accepted",
+      created_at: "2026-01-01T00:00:00Z",
+      content: { kind: "body", text: "admitted before the refresh" },
+    }]]));
+    const loose = api.looseInputsFor("s-1", [], []);
+    expect("loose input count", loose.length === 1);
+    const node = api.renderUnassociatedInput(loose[0], false);
+    expect("loose body from the Agent", byClass(node, "user-body")[0]?.textContent === "admitted before the refresh");
+    expect("loose state is explicit", node.textContent.includes("no turn in the loaded history"));
+    expect("loose note is not an assistant answer", node.textContent.includes("no assistant answer is implied"));
+  });
+
   check("the pending bubble shows the accepted text once", () => {
-    const node = api.renderPendingUser({
+    const node = api.renderUnassociatedInput({
       operation_id: "input-9",
       state: "accepted",
       created_at: "2026-01-01T00:00:00Z",
       text: "hello",
-    });
+      source: "local-send",
+    }, true);
     expect("pending role", byClass(node, "role").map((item) => item.textContent).join(",") === "You");
     expect("pending body", byClass(node, "user-body")[0]?.textContent === "hello");
     expect("pending note", node.textContent.includes("Accepted; the Agent has not recorded an assistant turn for this input yet. No new request was sent."));
-    expect("pending meta", node.textContent.includes("waiting for the assistant turn"));
+    expect("pending meta", node.textContent.includes("no turn in the loaded history"));
+  });
+
+  check("a malformed listed page fails closed instead of becoming empty", () => {
+    expect("empty array is a valid page", api.inputPageFrom({ inputs: [] })?.size === 0);
+    expect("missing inputs is not a page", api.inputPageFrom({}) === null);
+    expect("null inputs is not a page", api.inputPageFrom({ inputs: null }) === null);
+    expect("object inputs is not a page", api.inputPageFrom({ inputs: {} }) === null);
+    expect("entry without operation id is not a page", api.inputPageFrom({ inputs: [{ state: "accepted" }] }) === null);
+    expect("entry with a non-string id is not a page", api.inputPageFrom({ inputs: [{ operation_id: 7 }] }) === null);
+  });
+
+  check("only a terminal answer clears the retry text", () => {
+    for (const outcome of ["accepted", "replayed", "refused"]) {
+      expect("terminal outcome " + outcome, api.terminalInputAnswer(outcome) === true);
+    }
+    for (const outcome of ["not-sent", "unknown", "conflict"]) {
+      expect("non-terminal outcome " + outcome, api.terminalInputAnswer(outcome) === false);
+    }
   });
 
   check("the transcript layer never persists or injects HTML", () => {
     const source = associationSource + rendererSource;
     expect("localStorage in the transcript layer", !/localStorage|sessionStorage/.test(source));
+    expect("retry slot in the transcript layer", !/readPendingInput|writePendingInput|KEYS\.pendingInput/.test(source));
     expect("innerHTML in the transcript layer", !/innerHTML|outerHTML|insertAdjacentHTML/.test(source));
     expect("fetch in the pure transcript layer", !/\bfetch\s*\(/.test(source));
   });

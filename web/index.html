@@ -403,7 +403,7 @@ legend { padding: 0 4px; color: var(--ink-2); font-size: 12px; font-weight: 600;
         <label id="send-form-label" for="text" class="sr-only">Input text</label>
         <textarea id="text" name="text" rows="3" required maxlength="4000" aria-describedby="text-hint" placeholder="Message VERA — stored locally, sent at most once…"></textarea>
         <div class="composer-row">
-          <p id="text-hint" class="hint">Stored locally before sending; an accepted receipt is not a model answer. The first input forms the Agent session.</p>
+          <p id="text-hint" class="hint">Kept in this browser for a same-identity retry only while the send has no terminal answer; an accepted receipt is not a model answer. The first input forms the Agent session.</p>
           <button id="send" class="btn primary" type="submit">Send</button>
         </div>
       </form>
@@ -482,7 +482,7 @@ legend { padding: 0 4px; color: var(--ink-2); font-size: 12px; font-weight: 600;
     <details class="rail-note">
       <summary>How this local surface works</summary>
       <p>Agent calls go through the local Agent development host. Health, history, input-text and review reads add zero model/tool calls; an explicit turn runs the Agent's development fake model, so its model counter may move. Streaming text is display-only until a terminal event; a run with no terminal event stays unfinished/unknown.</p>
-      <p>User text is read from the Agent and shown as plain text; this page stores none of it and never renders it as Markdown or HTML. An accepted send is shown from memory until the Agent's own read returns it.</p>
+      <p>User text read back for the transcript is never stored here and is shown as plain text, never as Markdown or HTML. A not-yet-terminal input you are retrying may stay in this browser's local storage until the send is accepted or refused; that copy is never used to draw the transcript.</p>
       <p>Accepting records a human decision only. It does not commit, push, deploy or publish. Candidate and evidence content are stored by the Agent; this page never fetches or invents an evidence body.</p>
     </details>
   </aside>
@@ -553,16 +553,44 @@ function associatedInputIDs(turns, liveRuns) {
   for (const run of liveRuns) if (run.inputOperationId) ids.add(run.inputOperationId);
   return ids;
 }
-// pendingInputsFor returns the accepted inputs of one session that no turn or
-// live run references yet, oldest first. The Agent's read wins when it already
-// lists the operation id; the in-memory copy is only the fallback until it does.
-function pendingInputsFor(sessionID, turns, liveRuns) {
+// inputPageFrom classifies one listed input answer. A listed answer must carry
+// an array of identified inputs; a missing/null/non-array page or an entry
+// without an operation id is a malformed read, so it returns null and the caller
+// fails closed instead of showing an empty transcript.
+function inputPageFrom(body) {
+  if (!body || !Array.isArray(body.inputs)) return null;
+  const listed = new Map();
+  for (const input of body.inputs) {
+    if (!input || typeof input !== "object" || typeof input.operation_id !== "string" || !input.operation_id) return null;
+    listed.set(input.operation_id, input);
+  }
+  return listed;
+}
+// terminalInputAnswer reports whether an input answer is final, so the in-flight
+// retry copy can be cleared at once. Only accepted/replayed/refused prove the
+// send finished; not-sent and unknown keep the text for a same-identity retry.
+function terminalInputAnswer(outcome) {
+  return outcome === "accepted" || outcome === "replayed" || outcome === "refused";
+}
+// looseInputsFor returns the admitted inputs of one session that no turn or live
+// run references yet, oldest first. It merges the Agent's read with the in-memory
+// optimistic copy, so an input whose turn start was refused or is still unknown
+// stays visible after a refresh; an Agent entry for the same operation id wins.
+function looseInputsFor(sessionID, turns, liveRuns) {
   const associated = associatedInputIDs(turns, liveRuns);
   const listed = inputsBySession.get(sessionID);
   const out = [];
+  const seen = new Set();
+  if (listed) {
+    for (const input of listed.values()) {
+      if (associated.has(input.operation_id)) continue;
+      out.push(input);
+      seen.add(input.operation_id);
+    }
+  }
   for (const input of optimisticInputs.values()) {
-    if (input.session_id !== sessionID || associated.has(input.operation_id)) continue;
-    out.push((listed && listed.get(input.operation_id)) || input);
+    if (input.session_id !== sessionID || associated.has(input.operation_id) || seen.has(input.operation_id)) continue;
+    out.push(input);
   }
   return out.sort((a, b) => (a.created_at < b.created_at ? -1 : 1));
 }
@@ -817,14 +845,28 @@ async function sendInput(event) {
     }
     const acceptedInput = (body.outcome === "accepted" || body.outcome === "replayed") ? inputOperationID(body) : "";
     // Optimistic user bubble: the accepted text is remembered in memory only,
-    // keyed by the Agent's operation id, until the Agent's read returns it.
-    if (acceptedInput) rememberOptimisticInput(selected, acceptedInput, pending.content_text);
-    if (body.outcome === "accepted" || body.outcome === "replayed" || body.outcome === "refused") {
-      writePendingInput(null);
-      if (body.outcome === "accepted" || body.outcome === "replayed") byId("text").value = "";
+    // keyed by the Agent's operation id, until the Agent's read returns it. Draw
+    // it before the refresh reads so the accepted message is visible at once.
+    if (acceptedInput) {
+      rememberOptimisticInput(selected, acceptedInput, pending.content_text);
+      renderConversation();
     }
-    await loadSession(selected);
-    await loadList();
+    // The retry copy is only for a not-yet-terminal answer. Accepted, replayed
+    // and refused are final, so clear it immediately; unknown/not-sent keep it.
+    if (terminalInputAnswer(body.outcome)) {
+      writePendingInput(null);
+      if (acceptedInput) byId("text").value = "";
+    }
+    // The answer is already known. A later refresh failure must not be reported
+    // as "nothing was read", and must not skip the one turn for an accepted input.
+    try {
+      await loadSession(selected);
+      await loadList();
+    } catch (error) {
+      byId("send-state").textContent = acceptedInput
+        ? "Accepted, but the page could not refresh: " + error.message + ". The accepted input is kept and its turn is still started."
+        : describeInput(body) + " The page could not refresh: " + error.message;
+    }
     if (acceptedInput) await startTurn(selected, acceptedInput, null);
   } catch (error) {
     byId("send-state").textContent = "Request failed before a state was read: " + error.message + ". Operation " + pending.operation_id + " is kept and reused on the next attempt.";
@@ -895,9 +937,11 @@ async function loadInputs(sessionID) {
   try {
     const { status, body } = await api("/api/sessions/" + encodeURIComponent(sessionID) + "/inputs?limit=50");
     if (body.outcome === "listed") {
-      const listed = new Map();
-      for (const input of Array.isArray(body.inputs) ? body.inputs : []) {
-        if (input && typeof input.operation_id === "string" && input.operation_id) listed.set(input.operation_id, input);
+      const listed = inputPageFrom(body);
+      if (!listed) {
+        inputsBySession.delete(sessionID);
+        inputReadStateBySession.set(sessionID, "unknown/malformed inputs page");
+        return;
       }
       inputsBySession.set(sessionID, listed);
       inputReadStateBySession.set(sessionID, "listed");
@@ -988,9 +1032,9 @@ function renderConversation() {
     const turn = { turn_id: run.turnId || "(pending)", run_id: run.runId, session_id: run.sessionId, input_operation_id: run.inputOperationId || "", state: run.state };
     transcript.append(renderTurn(turn, run.text, !run.terminal, inputFor(selected, run.inputOperationId), inputRead));
   }
-  const pendingUsers = pendingInputsFor(selected, turns, liveRuns);
-  for (const input of pendingUsers) transcript.append(renderPendingUser(input));
-  if (turns.length === 0 && liveRuns.length === 0 && pendingUsers.length === 0) {
+  const looseInputs = looseInputsFor(selected, turns, liveRuns);
+  for (const input of looseInputs) transcript.append(renderUnassociatedInput(input, optimisticInputs.has(input.operation_id)));
+  if (turns.length === 0 && liveRuns.length === 0 && looseInputs.length === 0) {
     const empty = document.createElement("p");
     empty.className = "state";
     empty.textContent = "No turns yet. Send an input to start one.";
@@ -1293,6 +1337,12 @@ function renderUserMessage(input, inputState) {
     bubble.className = "user-body" + (input && input.source === "local-send" ? " pending-send" : "");
     bubble.textContent = body;
     built.column.append(bubble);
+    if (input && input.content && input.content.truncated) {
+      const truncated = document.createElement("p");
+      truncated.className = "input-state truncated";
+      truncated.textContent = "The Agent truncated this input at its display bound; the text above is not the complete message.";
+      built.column.append(truncated);
+    }
     if (input && input.source === "local-send") {
       const note = document.createElement("p");
       note.className = "input-state";
@@ -1341,21 +1391,24 @@ function renderTurn(turn, text, streaming, input, inputState) {
   article.append(renderAssistantMessage(text, streaming));
   return article;
 }
-// renderPendingUser shows an accepted input whose assistant turn is not recorded
-// yet. It is drawn from memory only; the Agent's read replaces it by operation
-// id, so the bubble never appears twice.
-function renderPendingUser(input) {
+// renderUnassociatedInput shows an admitted input that no loaded turn or live run
+// references. It covers both the just-accepted pending bubble (drawn from
+// memory) and an Agent-listed input whose turn is absent after a refresh; the
+// operation id keeps it unique against the turn rendering.
+function renderUnassociatedInput(input, acceptedHere) {
   const article = document.createElement("article");
   article.className = "turn pending-user";
   const meta = document.createElement("p");
   meta.className = "meta";
-  meta.textContent = "input " + (input.operation_id || "?") + " · accepted · waiting for the assistant turn";
+  meta.textContent = "input " + (input.operation_id || "?") + " · " + (input.state || "state unknown") + " · no turn in the loaded history";
   article.append(meta);
   const content = input.content || { kind: "body", text: input.text || "" };
   article.append(renderUserMessage({ operation_id: input.operation_id, state: input.state, created_at: input.created_at, source: input.source, content }, "listed"));
   const note = document.createElement("p");
   note.className = "input-state";
-  note.textContent = "Accepted; the Agent has not recorded an assistant turn for this input yet. No new request was sent.";
+  note.textContent = acceptedHere
+    ? "Accepted; the Agent has not recorded an assistant turn for this input yet. No new request was sent."
+    : "The Agent lists this admitted input, but no turn for it is in the loaded history. The text is shown from the Agent; no assistant answer is implied.";
   article.append(note);
   return article;
 }
