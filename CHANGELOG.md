@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- Added session rename from the page. The local host exposes same-origin
+  `PATCH /api/sessions/{id}` and forwards only `title`/`expected_version` to the
+  Agent's rename route with the pinned instance, passing the Agent's
+  `renamed`/`gap`/refusal answer through unchanged (including `409
+  conflict/title_version_mismatch`). Title and precondition are validated
+  locally before any request (1-80 code points, one line, no control
+  characters, no surrounding whitespace; a non-negative int32 version), so an
+  unusable request never reaches the Agent and a failed rename is never faked.
+  The page trims surrounding whitespace before saving and refuses an empty,
+  whitespace-only, over-long, multi-line or control-character title without
+  sending it.
+  The page adds an inline editor from the session list and the conversation
+  heading (Enter saves, Escape cancels), updates the list and heading
+  optimistically, replaces the preview with the Agent's title/version on
+  success, rolls back with the reason on refusal/gap/conflict/unknown, and asks
+  for a refresh on a version conflict. An unbound draft is not renameable
+  (it has no Agent session), and no title is written to local storage or the
+  client store: the Agent stays the title authority. No new dependency; no
+  model or tool call.
+- Fixed the inline rename editor across a session switch: loading another
+  session closes the editor and clears its input, and a save whose session is
+  no longer selected is discarded before any request, so Enter can never rename
+  the session the user just left. The optimistic/rollback/conflict behavior is
+  unchanged.
 - Raise the review request and Agent response bounds to 4 MiB: the 1 MiB
   manifest plus the 256 KiB evidence content can expand to six bytes per content
   byte under JSON escaping, so the former 2 MiB bound could refuse a packet whose

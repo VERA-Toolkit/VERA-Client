@@ -18,6 +18,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runMarkdownRenderSmoke } from "./markdown-render-smoke.mjs";
 import { runTranscriptRenderSmoke } from "./render-transcript-smoke.mjs";
+import { runRenameRenderSmoke } from "./render-rename-smoke.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pagePath = resolve(here, "..", "..", "web", "index.html");
@@ -189,6 +190,10 @@ failures.push(...markdown.failures);
 // here keeps the gate single-entry without a second check step.
 const transcript = runTranscriptRenderSmoke();
 failures.push(...transcript.failures);
+// The inline session-title rename lives in the same page; it is asynchronous
+// because a save awaits the host, so this smoke is awaited too.
+const rename = await runRenameRenderSmoke();
+failures.push(...rename.failures);
 
 if (failures.length > 0) {
   console.error("RENDER_SMOKE_FAIL (" + failures.length + " failure(s))");
@@ -198,3 +203,4 @@ if (failures.length > 0) {
 console.log("RENDER_CHECK_PASS (full, summary, stale, empty evidence)");
 console.log("MARKDOWN_RENDER_CHECK_PASS (" + markdown.cases + " cases)");
 console.log("TRANSCRIPT_RENDER_CHECK_PASS (" + transcript.cases + " cases)");
+console.log("RENAME_RENDER_CHECK_PASS (" + rename.cases + " cases)");
