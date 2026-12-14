@@ -64,5 +64,17 @@ if [[ "$node_actual" != "$node_pinned" ]]; then
   exit 2
 fi
 printf 'render smoke runtime: node %s\n' "$node_actual"
+# The aggregator is the single entry, and it reaches every other smoke through
+# an import. That import is the only thing making them run, so a new smoke that
+# nobody imported would sit in CI green and never execute. Fail the gate instead
+# of letting the missed import become silent coverage loss.
+for smoke in web/test/render-*-smoke.mjs; do
+  base="$(basename "$smoke")"
+  [[ "$base" == "render-review-smoke.mjs" ]] && continue
+  if ! grep -q "$base" web/test/render-review-smoke.mjs; then
+    printf 'render smoke %s is not reached by the aggregator web/test/render-review-smoke.mjs; import and run it there\n' "$base" >&2
+    exit 2
+  fi
+done
 "$node_bin" web/test/render-review-smoke.mjs
 printf 'CHECKS_PASS (gofmt, vet, test, build, no-vera-router, render-smoke)\n'
