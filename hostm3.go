@@ -332,16 +332,17 @@ func (c *HostClient) CloseM3Task(ctx context.Context, taskID string) (M3CloseRes
 }
 
 // GetM3Candidate publishes the live candidate of one task, including the real
-// diff text. The read never edits the worktree.
+// diff text. The read never edits the worktree. The candidate bound is applied
+// by the transport, which reports whether the answer was cut at that bound.
 func (c *HostClient) GetM3Candidate(ctx context.Context, taskID string) (M3CandidateResult, error) {
 	if err := validatePathSegment("task id", taskID); err != nil {
 		return M3CandidateResult{}, err
 	}
-	status, raw, err := c.do(ctx, http.MethodGet, c.endpoint(m3TaskRoute(taskID)+"/candidate", nil), nil, true)
+	status, raw, truncated, err := c.doBounded(ctx, http.MethodGet, c.endpoint(m3TaskRoute(taskID)+"/candidate", nil), nil, true, maxCandidateResponseBytes)
 	if err != nil {
 		return M3CandidateResult{}, err
 	}
-	return classifyM3Candidate(status, raw), nil
+	return classifyM3Candidate(status, raw, truncated), nil
 }
 
 // GetM3Evidence reads the five-class evidence summary of one task. It is a
@@ -602,9 +603,18 @@ func classifyM3Close(status int, raw []byte) M3CloseResult {
 	return M3CloseResult{Kind: M3OK, Status: status, Outcome: env.Outcome}
 }
 
-// classifyM3Candidate maps one live-candidate answer. A candidate without a
-// diff digest is not bindable and is reported as indeterminate.
-func classifyM3Candidate(status int, raw []byte) M3CandidateResult {
+// classifyM3Candidate maps one live-candidate answer. truncated is the
+// transport's report that the bounded read stopped at its limit; such an answer
+// is indeterminate with detail answer_too_large before any parse, so a cut body
+// is never mistaken for a genuinely absent candidate (missing_candidate) or for
+// a malformed object. A complete answer without a candidate keeps
+// missing_candidate; a complete candidate without a diff digest is not bindable
+// and stays candidate_without_diff_digest; an unparseable candidate stays
+// unreadable_candidate.
+func classifyM3Candidate(status int, raw []byte, truncated bool) M3CandidateResult {
+	if truncated {
+		return M3CandidateResult{Kind: M3Indeterminate, Status: status, Detail: "answer_too_large"}
+	}
 	var env m3Envelope
 	_ = json.Unmarshal(raw, &env)
 	if failure := classifyM3Failure(status, env); failure.Kind != M3OK {
