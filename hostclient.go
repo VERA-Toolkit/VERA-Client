@@ -75,8 +75,8 @@ const maxResponseBytes = MaxReviewResponseBytes
 // bound. The Agent caps one candidate diff at 4 MiB, and the same answer also
 // carries the manifest, the file list and the key, so a valid candidate can
 // exceed the shared review bound. Twice that cap leaves the envelope room; a
-// larger answer still reads as a fail-closed indeterminate, never as a silently
-// truncated diff.
+// larger answer still reads as a fail-closed indeterminate with detail
+// answer_too_large, never as a silently truncated diff.
 const maxCandidateResponseBytes = 8 << 20
 
 // ErrAgentInstanceUnpinned means no Agent instance id has been fixed yet, so no
@@ -461,13 +461,77 @@ func (c *HostClient) endpoint(route string, query url.Values) *url.URL {
 // do performs exactly one exchange and reads a bounded body. A business request
 // carries the fixed instance id; without one it is not sent at all. A redirect
 // off the fixed loopback origin is refused before it is sent, so a 3xx answer
-// here can never have carried this request to another host.
+// here can never have carried this request to another host. Its read is
+// unchanged from before: it returns at most the route's bound and drops the
+// truncation fact. Only the M3 candidate read, which must classify a cut answer
+// distinctly, calls doBounded directly.
 func (c *HostClient) do(ctx context.Context, method string, u *url.URL, body []byte, withInstance bool) (int, []byte, error) {
+	resp, err := c.exchange(ctx, method, u, body, withInstance)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, responseReadLimit(u.Path)))
+	if err != nil {
+		log.Printf("client sender: read %s %s response failed: %v", method, u.Path, err)
+		return resp.StatusCode, nil, ErrAgentResponseUnreadable
+	}
+	return resp.StatusCode, raw, nil
+}
+
+// responseReadLimit selects the response bound for one path. The M3 candidate
+// route gets its own larger bound; every other route keeps the shared review
+// bound unchanged.
+func responseReadLimit(path string) int64 {
+	if strings.HasSuffix(path, "/candidate") {
+		return maxCandidateResponseBytes
+	}
+	return maxResponseBytes
+}
+
+// readBounded reads at most limit bytes and reports whether the body had more.
+// Reading one extra byte makes the truncation fact observable: a body of exactly
+// limit bytes is complete, while any byte beyond limit means the bound cut the
+// answer. The returned bytes are capped at limit, as before.
+func readBounded(r io.Reader, limit int64) ([]byte, bool, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(raw)) > limit {
+		return raw[:limit], true, nil
+	}
+	return raw, false, nil
+}
+
+// doBounded performs exactly one exchange and reads a bounded body, reporting
+// whether the peer sent bytes beyond limit. The bound is explicit so the caller
+// that needs the truncation fact cannot lose it to a path-based choice. raw is
+// capped at limit bytes and truncated is true only when the body exceeded it.
+func (c *HostClient) doBounded(ctx context.Context, method string, u *url.URL, body []byte, withInstance bool, limit int64) (int, []byte, bool, error) {
+	resp, err := c.exchange(ctx, method, u, body, withInstance)
+	if err != nil {
+		return 0, nil, false, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, truncated, err := readBounded(resp.Body, limit)
+	if err != nil {
+		log.Printf("client sender: read %s %s response failed: %v", method, u.Path, err)
+		return resp.StatusCode, nil, false, ErrAgentResponseUnreadable
+	}
+	return resp.StatusCode, raw, truncated, nil
+}
+
+// exchange sends one request and returns the received response. A business
+// request carries the fixed instance id; without one it is not sent at all.
+// Transport failures are logged and reduced to their category. The caller owns
+// closing resp.Body.
+func (c *HostClient) exchange(ctx context.Context, method string, u *url.URL, body []byte, withInstance bool) (*http.Response, error) {
 	var instance string
 	if withInstance {
 		instance = c.AgentInstance()
 		if instance == "" {
-			return 0, nil, ErrAgentInstanceUnpinned
+			return nil, ErrAgentInstanceUnpinned
 		}
 	}
 	var reader io.Reader
@@ -477,7 +541,7 @@ func (c *HostClient) do(ctx context.Context, method string, u *url.URL, body []b
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), reader)
 	if err != nil {
 		log.Printf("client sender: build %s %s failed: %v", method, u.Path, err)
-		return 0, nil, errors.New("client sender: request build failed")
+		return nil, errors.New("client sender: request build failed")
 	}
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
@@ -492,20 +556,9 @@ func (c *HostClient) do(ctx context.Context, method string, u *url.URL, body []b
 		// but it is diagnostic text: it goes to the log only, never into a stored
 		// association or a response.
 		log.Printf("client sender: %s %s transport failure: %v", method, u.Path, err)
-		return 0, nil, ErrAgentUnreachable
+		return nil, ErrAgentUnreachable
 	}
-	defer func() { _ = resp.Body.Close() }()
-
-	limit := int64(maxResponseBytes)
-	if strings.HasSuffix(u.Path, "/candidate") {
-		limit = maxCandidateResponseBytes
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit))
-	if err != nil {
-		log.Printf("client sender: read %s %s response failed: %v", method, u.Path, err)
-		return resp.StatusCode, nil, ErrAgentResponseUnreadable
-	}
-	return resp.StatusCode, raw, nil
+	return resp, nil
 }
 
 // statusClientClosedRequest is the non-standard 499 some servers use when the
