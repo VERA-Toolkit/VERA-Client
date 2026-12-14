@@ -484,6 +484,10 @@ legend { padding: 0 4px; color: var(--ink-2); font-size: 12px; font-weight: 600;
         <div id="m3-candidate" aria-label="Candidate diff and facts"></div>
         <p id="m3-evidence-state" class="status small" role="status" aria-live="polite"></p>
         <div id="m3-evidence" aria-label="Five-class evidence"></div>
+        <div class="action-row">
+          <button id="m3-bind-review" class="btn primary small" type="button">Bind candidate to review</button>
+        </div>
+        <p class="hint">Binding carries the live candidate key into the review manifest and the Agent's evidence digests into the five reference fields. It fills no evidence content: that packet text is the reviewer's, not the page's. Once bound, a decision is refused below unless its diff and manifest digests still match.</p>
         <p class="hint">The gate is the Agent's automatic outcome: <code>running</code>, <code>precheck_failed</code>, <code>awaiting_review</code>, <code>run_failed</code> and the rest of the closed status vocabulary are printed verbatim. <code>awaiting_review</code> is not a completed or accepted change, and this panel records no human decision.</p>
       </div>
     </details>
@@ -2156,6 +2160,59 @@ function renderM3Evidence(container, evidence) {
     m3AppendLine(container, "m3-evidence-class", parts.join(" · "));
   }
 }
+// ---- Leg 3: bind the live candidate to the human decision ----
+// m3ReviewBinding turns the Agent's live candidate and five-class evidence into
+// the fields a human decision must carry: the candidate key verbatim, one
+// reference per class the Agent marks present with a digest, and the classes it
+// cannot bind. It is pure so the smoke can prove the binding without a DOM; a
+// class without a status/digest is reported missing and never invents a
+// reference.
+function m3ReviewBinding(candidate, evidence) {
+  const key = candidate && candidate.key && typeof candidate.key === "object" && !Array.isArray(candidate.key)
+    ? candidate.key
+    : null;
+  const classes = evidence && evidence.classes && typeof evidence.classes === "object" ? evidence.classes : {};
+  const refs = [];
+  const missing = [];
+  for (const kind of M3_EVIDENCE_CLASS_ORDER) {
+    const cls = classes[kind] && typeof classes[kind] === "object" ? classes[kind] : null;
+    const digest = cls && cls.status === "present" && typeof cls.digest === "string" ? cls.digest.trim() : "";
+    if (digest) refs.push({ kind: kind, ref: digest });
+    else missing.push(kind);
+  }
+  return { manifest: key, refs: refs, missing: missing };
+}
+function m3ShortDigest(value) {
+  return value.length > 12 ? value.slice(0, 12) + "…" : value;
+}
+// m3ReviewBindingMatches compares the manifest this page would submit with the
+// digests recorded when the candidate was bound. The two content digests are
+// the candidate identity the human signed, so a missing or different one is a
+// mismatch with a human-readable reason: submitReview refuses before it sends.
+function m3ReviewBindingMatches(manifest, bound) {
+  const record = bound && typeof bound === "object" && !Array.isArray(bound) ? bound : null;
+  if (!record) return { ok: false, reason: "No bound candidate digest is recorded in this page session." };
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+    return { ok: false, reason: "The candidate manifest is not one JSON object, so it does not match the bound candidate." };
+  }
+  for (const field of ["diff_sha256", "manifest_sha256"]) {
+    const boundValue = typeof record[field] === "string" ? record[field].trim() : "";
+    if (!boundValue) {
+      return { ok: false, reason: "The binding carries no " + field + ", so it does not match the bound candidate." };
+    }
+    const manifestValue = typeof manifest[field] === "string" ? manifest[field].trim() : "";
+    if (!manifestValue) {
+      return { ok: false, reason: "The manifest has no " + field + ", so it does not match the bound candidate " + field + "." };
+    }
+    if (manifestValue !== boundValue) {
+      return {
+        ok: false,
+        reason: "The manifest " + field + " " + m3ShortDigest(manifestValue) + " does not match the bound candidate " + field + " " + m3ShortDigest(boundValue) + ".",
+      };
+    }
+  }
+  return { ok: true, reason: "" };
+}
 // M3 RENDERER END
 // M3 CONTROLLER START
 // The M3 task surface only opens a task, starts one turn, polls the task-bound
@@ -2167,6 +2224,12 @@ let m3TaskID = "";
 let m3RunID = "";
 let m3PollTimer = null;
 let m3PollCount = 0;
+// Leg 3 binding: the last candidate/evidence reads of this page session and the
+// two content digests a human binding signed. They live in page memory only (a
+// reload drops them); the Agent remains the authority for the recorded decision.
+let m3Candidate = null;
+let m3Evidence = null;
+let m3ReviewBound = null;
 function m3Input(id) {
   const node = byId(id);
   return node && typeof node.value === "string" ? node.value.trim() : "";
@@ -2202,6 +2265,7 @@ async function m3OpenTask() {
   m3TaskID = "";
   m3RunID = "";
   m3ClearReads();
+  m3ResetBinding();
   m3SetState("m3-run-state", "");
   m3SetState("m3-candidate-state", "");
   m3SetState("m3-evidence-state", "");
@@ -2233,8 +2297,11 @@ async function m3StartTurn() {
   m3RunID = "";
   m3PollCount = 0;
   // A new turn can produce a different candidate; drop the previous reads so an
-  // old diff is never shown next to a new gate.
+  // old diff is never shown, or bound, next to a new gate. An explicit binding
+  // survives: a decision already signed stays guarded by its own digests.
   m3ClearContainers(["m3-candidate", "m3-evidence"]);
+  m3Candidate = null;
+  m3Evidence = null;
   m3SetState("m3-candidate-state", "");
   m3SetState("m3-evidence-state", "");
   renderM3Run(byId("m3-gate"), null);
@@ -2294,12 +2361,15 @@ async function m3ReadCandidate() {
   try {
     const { status, body } = await api("/api/m3/tasks/" + encodeURIComponent(m3TaskID) + "/candidate");
     if (body && body.outcome === "found" && body.candidate) {
+      m3Candidate = body.candidate;
       renderM3Candidate(byId("m3-candidate"), body.candidate);
       m3SetState("m3-candidate-state", "Candidate read (status " + status + "). " + m3CandidateFacts(body.candidate).join(" · ") + ". The diff is plain text; it is not executed, applied or rendered as HTML here.");
       return;
     }
+    m3Candidate = null;
     m3SetState("m3-candidate-state", m3FailureText(status, body) + " No candidate is shown.");
   } catch (error) {
+    m3Candidate = null;
     m3SetState("m3-candidate-state", "Candidate read failed: " + error.message + ".");
   }
 }
@@ -2309,14 +2379,63 @@ async function m3ReadEvidence() {
   try {
     const { status, body } = await api("/api/m3/tasks/" + encodeURIComponent(m3TaskID) + "/evidence");
     if (body && body.outcome === "evidence" && body.classes && typeof body.classes === "object") {
+      m3Evidence = body;
       renderM3Evidence(byId("m3-evidence"), body);
       m3SetState("m3-evidence-state", "Evidence read (status " + status + "): " + Object.keys(body.classes).length + " class(es). Status and digest are the Agent's; content is summarised by top-level key only.");
       return;
     }
+    m3Evidence = null;
     m3SetState("m3-evidence-state", m3FailureText(status, body) + " No evidence is shown.");
   } catch (error) {
+    m3Evidence = null;
     m3SetState("m3-evidence-state", "Evidence read failed: " + error.message + ".");
   }
+}
+// m3ResetBinding drops the page-session binding and the reads it came from. A
+// new task is a new review context, so an old binding must not silently guard
+// or bind it.
+function m3ResetBinding() {
+  m3Candidate = null;
+  m3Evidence = null;
+  m3ReviewBound = null;
+}
+// m3OpenReviewDrawer opens the human review panel. Binding does not decide: it
+// only fills the manifest and reference fields the human still reviews.
+function m3OpenReviewDrawer() {
+  const app = document.querySelector(".app");
+  if (app && !app.classList.contains("review-open")) app.classList.add("review-open");
+  const panel = document.querySelector(".review-panel");
+  if (panel) panel.open = true;
+}
+function m3BindReview() {
+  if (!m3Candidate) { m3SetState("m3-state", "Read the candidate first."); return; }
+  const binding = m3ReviewBinding(m3Candidate, m3Evidence);
+  const manifest = binding.manifest;
+  const diffSHA = manifest && typeof manifest.diff_sha256 === "string" ? manifest.diff_sha256.trim() : "";
+  const manifestSHA = manifest && typeof manifest.manifest_sha256 === "string" ? manifest.manifest_sha256.trim() : "";
+  if (!diffSHA || !manifestSHA) {
+    m3SetState("m3-state", "The candidate key carries no diff_sha256/manifest_sha256, so it cannot be bound to a review decision. Read the candidate again.");
+    return;
+  }
+  // The manifest is the Agent's candidate key, not a page-built document: it is
+  // written without pretty printing and keeps the Agent's key order.
+  byId("review-manifest").value = JSON.stringify(manifest);
+  const refByKind = {};
+  for (const item of binding.refs) refByKind[item.kind] = item.ref;
+  // Only the reference fields are written, and every class is overwritten so a
+  // reference from an older candidate cannot survive. The content textareas
+  // stay untouched: the packet content is what the human reviewed, and filling
+  // it here would forge it.
+  for (const kind of M3_EVIDENCE_CLASS_ORDER) {
+    const input = byId("review-evidence-" + kind);
+    if (input) input.value = refByKind[kind] || "";
+  }
+  m3ReviewBound = { diff_sha256: diffSHA, manifest_sha256: manifestSHA };
+  m3OpenReviewDrawer();
+  renderReviewGate();
+  const taskID = typeof manifest.task_id === "string" && manifest.task_id ? manifest.task_id : "unknown task";
+  byId("review-state").textContent = "Candidate " + m3ShortDigest(manifestSHA) + " is bound from this page. The manifest and the five reference fields were filled from the Agent; the evidence content and the decision are still yours, and a decision for a different candidate is refused before it is sent.";
+  m3SetState("m3-state", "Bound " + taskID + " · diff " + m3ShortDigest(diffSHA) + " · evidence present " + binding.refs.length + "/5. The manifest and references are filled; the evidence content and the decision are still yours.");
 }
 // M3 CONTROLLER END
 // ---- Human review surface (#287) ----
@@ -2589,6 +2708,17 @@ async function submitReview(decision) {
     byId("review-reason").focus();
     return;
   }
+  // Leg 3 guard: once this page session bound a manifest to a live candidate, a
+  // decision may only be sent for exactly that candidate. The check runs before
+  // any request or operation id: a mismatched manifest is refused here, not
+  // sent.
+  if (m3ReviewBound) {
+    const binding = m3ReviewBindingMatches(manifest, m3ReviewBound);
+    if (!binding.ok) {
+      byId("review-state").textContent = "Decision not sent: " + binding.reason;
+      return;
+    }
+  }
   let pending = readJSON(KEYS.review);
   if (!pending || pending.task_id !== taskID || pending.decision !== decision) {
     pending = { operation_id: newOperationId(), task_id: taskID, decision: decision };
@@ -2705,6 +2835,7 @@ byId("toggle-review").addEventListener("click", () => {
   byId("m3-turn").addEventListener("click", m3StartTurn);
   byId("m3-read-candidate").addEventListener("click", m3ReadCandidate);
   byId("m3-read-evidence").addEventListener("click", m3ReadEvidence);
+  byId("m3-bind-review").addEventListener("click", m3BindReview);
   byId("review-manifest").addEventListener("input", renderReviewGate);
   for (const cls of REVIEW_EVIDENCE_CLASSES) {
     const input = byId("review-evidence-" + cls.kind);
