@@ -488,7 +488,17 @@ func (c *HostClient) do(ctx context.Context, method string, u *url.URL, body []b
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	// The Agent caps one candidate diff at 4 MiB, and the same answer also
+	// carries the manifest, the file list and the key, so a valid candidate can
+	// exceed the shared review bound. Twice that cap leaves the envelope room; a
+	// larger answer still reads as a fail-closed indeterminate, never as a
+	// silently truncated diff.
+	const maxCandidateResponseBytes = 8 << 20
+	limit := int64(maxResponseBytes)
+	if strings.HasSuffix(u.Path, "/candidate") {
+		limit = maxCandidateResponseBytes
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 	if err != nil {
 		log.Printf("client sender: read %s %s response failed: %v", method, u.Path, err)
 		return resp.StatusCode, nil, ErrAgentResponseUnreadable
