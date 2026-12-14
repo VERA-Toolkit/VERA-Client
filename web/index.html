@@ -310,6 +310,18 @@ textarea:focus, input[type="text"]:focus { border-color: var(--accent); outline:
 .review-panel .review-class label { margin: 0; font-size: 11.5px; }
 .review-panel .review-class textarea { min-height: 44px; }
 .review-panel .review-class textarea.review-content { min-height: 64px; }
+/* ---- M3 task surface ---- */
+.m3-panel > summary { display: flex; align-items: center; justify-content: space-between; }
+.m3-panel .rail-body { display: flex; flex-direction: column; gap: 8px; }
+.m3-panel label { display: block; font-size: 12px; color: var(--ink-2); font-weight: 600; margin-top: 4px; }
+.m3-panel input[type="text"] { min-height: 34px; padding: 6px 9px; font: 12px/1.5 var(--mono); }
+.m3-panel textarea { min-height: 46px; padding: 7px 9px; font: 12px/1.5 var(--mono); }
+.m3-panel .m3-fact,
+.m3-panel .m3-gate-line,
+.m3-panel .m3-evidence-class { margin: 0; font: 11px/1.5 var(--mono); color: var(--ink-2); word-break: break-word; }
+.m3-panel .m3-gate-line:first-child { color: var(--ink); font-family: var(--font); font-size: 12px; font-weight: 650; }
+.m3-panel .m3-diff { margin: 4px 0 0; max-height: 260px; overflow: auto; background: #0b0f16; border: 1px solid var(--line); border-radius: 8px; padding: 8px; font: 11px/1.5 var(--mono); color: var(--ink-2); white-space: pre-wrap; word-break: break-word; }
+#m3-task, #m3-gate, #m3-candidate, #m3-evidence { display: flex; flex-direction: column; gap: 6px; }
 .action-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
 #review-record { display: flex; flex-direction: column; gap: 10px; }
 .record { border: 1px solid var(--line); border-radius: 10px; padding: 10px; background: rgba(255,255,255,.02); }
@@ -365,7 +377,7 @@ legend { padding: 0 4px; color: var(--ink-2); font-size: 12px; font-weight: 600;
     <div class="topbar-actions">
       <span id="health-state" class="status" role="status" aria-live="polite">Health not checked yet.</span>
       <button id="health-check" class="btn ghost small" type="button">Check health</button>
-      <button id="toggle-review" class="btn ghost small" type="button">Review</button>
+      <button id="toggle-review" class="btn ghost small" type="button" title="Open the M3 task surface and the human-review drawer">Review / M3</button>
     </div>
   </header>
 
@@ -443,6 +455,39 @@ legend { padding: 0 4px; color: var(--ink-2); font-size: 12px; font-weight: 600;
   </main>
 
   <aside class="rail" aria-label="Human review and local development notes">
+    <details class="panel m3-panel" id="m3-panel" open>
+      <summary><span>M3 controlled change</span> <span class="tag">task</span></summary>
+      <div class="rail-body">
+        <p id="m3-state" class="status small" role="status" aria-live="polite">No M3 task opened from this page yet. Tasks, runs, candidates and evidence are Agent process state: an Agent restart loses them.</p>
+
+        <label for="m3-task-id">Task id</label>
+        <input id="m3-task-id" type="text" autocomplete="off" spellcheck="false" placeholder="demo-task-2">
+        <label for="m3-baseline">Baseline commit</label>
+        <input id="m3-baseline" type="text" autocomplete="off" spellcheck="false" placeholder="the commit the detached worktree starts from">
+        <label for="m3-write-set">Write set allow (one pattern per line)</label>
+        <textarea id="m3-write-set" rows="2" spellcheck="false" placeholder="greeting.go"></textarea>
+        <button id="m3-open" class="btn primary small" type="button">Open task</button>
+        <p id="m3-task-state" class="status small" role="status" aria-live="polite"></p>
+        <div id="m3-task" aria-label="Opened M3 task"></div>
+
+        <label for="m3-instruction">Turn instruction</label>
+        <textarea id="m3-instruction" rows="3" spellcheck="false" placeholder="Describe the controlled change this turn should make"></textarea>
+        <button id="m3-turn" class="btn primary small" type="button">Start a turn</button>
+        <p id="m3-run-state" class="status small" role="status" aria-live="polite"></p>
+        <div id="m3-gate" aria-label="Run gate" aria-live="polite"></div>
+
+        <div class="action-row">
+          <button id="m3-read-candidate" class="btn secondary small" type="button">Read candidate</button>
+          <button id="m3-read-evidence" class="btn secondary small" type="button">Read evidence</button>
+        </div>
+        <p id="m3-candidate-state" class="status small" role="status" aria-live="polite"></p>
+        <div id="m3-candidate" aria-label="Candidate diff and facts"></div>
+        <p id="m3-evidence-state" class="status small" role="status" aria-live="polite"></p>
+        <div id="m3-evidence" aria-label="Five-class evidence"></div>
+        <p class="hint">The gate is the Agent's automatic outcome: <code>running</code>, <code>precheck_failed</code>, <code>awaiting_review</code>, <code>run_failed</code> and the rest of the closed status vocabulary are printed verbatim. <code>awaiting_review</code> is not a completed or accepted change, and this panel records no human decision.</p>
+      </div>
+    </details>
+
     <details class="panel review-panel">
       <summary><span id="review-heading">Human review</span> <span class="tag">M3</span></summary>
       <div class="rail-body">
@@ -1936,6 +1981,344 @@ async function stopRun() {
     byId("stop").disabled = false;
   }
 }
+// ---- M3 task surface (#503 Leg 2) ----
+// M3 RENDERER START
+// The M3 task surface shows exactly what the Agent's /api/m3 proxy returned. The
+// gate status, the verification value and the reason are printed verbatim, so
+// awaiting_review never reads as a finished or accepted change. Every value here
+// is assigned with textContent, and the candidate diff is plain text inside one
+// <pre>: the page never parses, executes or renders M3 content as HTML.
+const M3_GATE_HEADLINES = {
+  running: "Running — the run or its automatic precheck/verification step is still in progress.",
+  precheck_failed: "Precheck failed — the candidate did not reach verification or human review.",
+  precheck_error: "Precheck error — the host could not produce a precheck result.",
+  awaiting_review: "Awaiting human review — the precheck passed and verification was recorded; no human decision has been recorded yet.",
+  verification_error: "Verification error — the host could not record a fixed-verification result.",
+  run_stopped: "Run stopped — the run ended without an editing completion, so no precheck ran.",
+  run_failed: "Run failed — the run ended without an editing completion, so no precheck ran.",
+  run_unknown: "Run outcome unknown — the run ended without a recorded outcome, so no precheck ran."
+};
+const M3_EVIDENCE_CLASS_ORDER = [
+  "candidate_baseline_diff", "precheck", "verification", "limits_uncovered", "unknown_cleanup_cost"
+];
+function m3GateLines(gate) {
+  if (!gate) {
+    return [
+      "No gate recorded for this run yet — the run has not reached the automatic precheck.",
+      "status: not recorded",
+      "verification: not recorded"
+    ];
+  }
+  const status = typeof gate.status === "string" ? gate.status : "";
+  const verification = typeof gate.verification === "string" ? gate.verification : "";
+  const lines = [
+    M3_GATE_HEADLINES[status] || "Gate status unknown — the Agent's status is shown verbatim below.",
+    "status: " + (status || "not recorded"),
+    "verification: " + (verification || "not recorded")
+  ];
+  if (typeof gate.reason === "string" && gate.reason) lines.push("reason: " + gate.reason);
+  return lines;
+}
+// m3GateTerminal is true when the gate left running. It is a read fact only: a
+// terminal gate still needs the human decision, so it is never a completion.
+function m3GateTerminal(gate) {
+  const status = gate && typeof gate.status === "string" ? gate.status : "";
+  return status !== "" && status !== "running";
+}
+// m3ContentKeys names the top-level keys of one evidence content document. The
+// body is never expanded into the page.
+function m3ContentKeys(content) {
+  if (content === null || content === undefined) return "";
+  if (Array.isArray(content)) return content.length + " item(s)";
+  if (typeof content === "object") {
+    const keys = Object.keys(content);
+    return keys.length > 0 ? keys.join(", ") : "(empty object)";
+  }
+  return "(" + typeof content + " value)";
+}
+function m3EvidenceRows(evidence) {
+  const classes = evidence && evidence.classes && typeof evidence.classes === "object" ? evidence.classes : {};
+  const rank = (name) => {
+    const index = M3_EVIDENCE_CLASS_ORDER.indexOf(name);
+    return index < 0 ? M3_EVIDENCE_CLASS_ORDER.length : index;
+  };
+  const names = Object.keys(classes).sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0));
+  return names.map((name) => {
+    const cls = classes[name] && typeof classes[name] === "object" ? classes[name] : {};
+    const status = typeof cls.status === "string" && cls.status ? cls.status : "unknown";
+    // A missing class never shows a digest, even if a digest was carried with it.
+    const digest = status === "present" && typeof cls.digest === "string" && cls.digest ? cls.digest : "";
+    return { name, status, digest, contentKeys: m3ContentKeys(cls.content) };
+  });
+}
+function m3JSONText(value) {
+  if (value === null || value === undefined) return "not recorded";
+  try { return JSON.stringify(value); } catch { return "unreadable"; }
+}
+function m3CandidateFacts(candidate) {
+  const record = candidate || {};
+  return [
+    "diff_sha256: " + (typeof record.diff_sha256 === "string" && record.diff_sha256 ? record.diff_sha256 : "not recorded"),
+    "diff_bytes: " + (typeof record.diff_bytes === "number" ? record.diff_bytes : "not recorded"),
+    "files: " + m3JSONText(record.files)
+  ];
+}
+// m3FailureKind classifies one non-success /api/m3 answer. not_configured and
+// unknown_task keep their own names so the page can say the surface is disabled
+// or the task is absent instead of drawing an empty task.
+function m3FailureKind(status, body) {
+  const answer = body && typeof body === "object" ? body : {};
+  const refusal = answer.refusal && typeof answer.refusal === "object" ? answer.refusal : null;
+  if (answer.outcome === "refused" && refusal) {
+    return refusal.code === "not_configured" ? "not_configured" : "refused";
+  }
+  if (answer.outcome === "gap") {
+    return answer.gap && answer.gap.reason === "unknown_task" ? "unknown_task" : "gap";
+  }
+  if (status === 502) return "technical_unknown";
+  return "unknown";
+}
+function m3FailureText(status, body) {
+  const answer = body && typeof body === "object" ? body : {};
+  const kind = m3FailureKind(status, answer);
+  if (kind === "not_configured") {
+    return "M3 is not configured on the agent (status " + status + ", refused/not_configured). Nothing was opened or started, and no empty task is shown.";
+  }
+  if (kind === "unknown_task") {
+    return "The task does not exist on the agent (status " + status + ", gap/unknown_task). A gap is not an empty task; nothing is shown as an open task.";
+  }
+  if (kind === "technical_unknown") {
+    return "The M3 answer is technically unknown (status " + status + ", stage " + (answer.stage || "agent-unreachable") + "). Nothing was assumed or retried; every M3 fact stays unknown.";
+  }
+  if (kind === "refused") {
+    const refusal = answer.refusal || {};
+    return "M3 request refused (status " + status + ", " + (refusal.code || "refused") + (refusal.reason ? "/" + refusal.reason : "") + ").";
+  }
+  if (kind === "gap") {
+    const gap = answer.gap || {};
+    return "The M3 read returned a gap (status " + status + ", " + (gap.reason || "unknown") + (gap.scope ? "/" + gap.scope : "") + "); a gap is not an empty task.";
+  }
+  return "The M3 answer is unknown (status " + status + ", outcome " + (answer.outcome || "unreadable") + ").";
+}
+function m3AppendLine(container, className, text) {
+  const line = document.createElement("p");
+  line.className = className;
+  line.textContent = text;
+  container.append(line);
+  return line;
+}
+function renderM3Task(container, task) {
+  if (!container) return;
+  container.replaceChildren();
+  const record = task || {};
+  const facts = [
+    ["task_id", record.task_id],
+    ["baseline_commit", record.baseline_commit],
+    ["repo_ref", record.repo_ref],
+    ["write_set_digest", record.write_set_digest],
+    ["worktree_head", record.worktree_head]
+  ];
+  for (const [label, value] of facts) {
+    m3AppendLine(container, "m3-fact", label + ": " + (typeof value === "string" && value ? value : "not recorded"));
+  }
+}
+function renderM3Run(container, run) {
+  if (!container) return;
+  container.replaceChildren();
+  const record = run || {};
+  m3AppendLine(container, "m3-fact", "run: " + (record.run_id || "not recorded") + " · state: " + (record.state || "unknown") + " · ended_at: " + (record.ended_at || "null (not ended)"));
+  for (const line of m3GateLines(record.gate)) m3AppendLine(container, "m3-gate-line", line);
+}
+function renderM3Candidate(container, candidate) {
+  if (!container) return;
+  container.replaceChildren();
+  for (const fact of m3CandidateFacts(candidate)) m3AppendLine(container, "m3-fact", fact);
+  const diff = candidate && typeof candidate.diff === "string" ? candidate.diff : "";
+  if (!diff) m3AppendLine(container, "m3-fact", "The Agent returned an empty candidate diff.");
+  const pre = document.createElement("pre");
+  pre.className = "m3-diff";
+  pre.setAttribute("aria-label", "Candidate diff, shown as plain text");
+  pre.textContent = diff;
+  container.append(pre);
+}
+function renderM3Evidence(container, evidence) {
+  if (!container) return;
+  container.replaceChildren();
+  const rows = m3EvidenceRows(evidence);
+  if (rows.length === 0) {
+    m3AppendLine(container, "m3-fact", "The Agent returned no evidence class.");
+    return;
+  }
+  for (const row of rows) {
+    const parts = [row.name, row.status];
+    if (row.digest) parts.push("digest " + row.digest);
+    if (row.contentKeys) parts.push("content keys: " + row.contentKeys);
+    m3AppendLine(container, "m3-evidence-class", parts.join(" · "));
+  }
+}
+// M3 RENDERER END
+// M3 CONTROLLER START
+// The M3 task surface only opens a task, starts one turn, polls the task-bound
+// run and reads the candidate/evidence. It records no human decision: a gate is
+// displayed, never signed here (Leg 3 owns accept/reject).
+const M3_POLL_INTERVAL_MS = 2000;
+const M3_POLL_LIMIT = 90;
+let m3TaskID = "";
+let m3RunID = "";
+let m3PollTimer = null;
+let m3PollCount = 0;
+function m3Input(id) {
+  const node = byId(id);
+  return node && typeof node.value === "string" ? node.value.trim() : "";
+}
+function m3SetState(id, text) {
+  const node = byId(id);
+  if (node) node.textContent = text;
+}
+function m3WriteSetAllow() {
+  const raw = byId("m3-write-set") && typeof byId("m3-write-set").value === "string" ? byId("m3-write-set").value : "";
+  return raw.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
+}
+function m3StopPoll() {
+  if (m3PollTimer !== null) { clearTimeout(m3PollTimer); m3PollTimer = null; }
+}
+function m3ClearContainers(ids) {
+  for (const id of ids) {
+    const node = byId(id);
+    if (node && typeof node.replaceChildren === "function") node.replaceChildren();
+  }
+}
+function m3ClearReads() {
+  m3ClearContainers(["m3-task", "m3-gate", "m3-candidate", "m3-evidence"]);
+}
+async function m3OpenTask() {
+  const taskID = m3Input("m3-task-id");
+  const baseline = m3Input("m3-baseline");
+  const allow = m3WriteSetAllow();
+  if (!taskID) { m3SetState("m3-task-state", "Enter a task id."); return; }
+  if (!baseline) { m3SetState("m3-task-state", "Enter the baseline commit."); return; }
+  if (allow.length === 0) { m3SetState("m3-task-state", "Enter at least one write-set allow pattern, one per line."); return; }
+  m3StopPoll();
+  m3TaskID = "";
+  m3RunID = "";
+  m3ClearReads();
+  m3SetState("m3-run-state", "");
+  m3SetState("m3-candidate-state", "");
+  m3SetState("m3-evidence-state", "");
+  m3SetState("m3-task-state", "Opening task " + taskID + " at " + baseline + "…");
+  try {
+    const { status, body } = await api("/api/m3/tasks", {
+      method: "POST",
+      body: JSON.stringify({ task_id: taskID, baseline_commit: baseline, write_set: { allow: allow, exclude: [] } })
+    });
+    if ((body.outcome === "opened" || body.outcome === "found") && body.task) {
+      m3TaskID = typeof body.task.task_id === "string" && body.task.task_id ? body.task.task_id : taskID;
+      renderM3Task(byId("m3-task"), body.task);
+      renderM3Run(byId("m3-gate"), null);
+      m3SetState("m3-task-state", "Task " + m3TaskID + " " + body.outcome + " (status " + status + ").");
+      m3SetState("m3-run-state", "No run started from this page.");
+      return;
+    }
+    m3SetState("m3-task-state", m3FailureText(status, body) + " No task was opened.");
+  } catch (error) {
+    m3SetState("m3-task-state", "Open request failed before a state was read: " + error.message + ".");
+  }
+}
+async function m3StartTurn() {
+  if (!m3TaskID) { m3SetState("m3-run-state", "Open a task first."); return; }
+  const instruction = m3Input("m3-instruction");
+  if (!instruction) { m3SetState("m3-run-state", "Enter a turn instruction."); return; }
+  const operationID = newOperationId();
+  m3StopPoll();
+  m3RunID = "";
+  m3PollCount = 0;
+  // A new turn can produce a different candidate; drop the previous reads so an
+  // old diff is never shown next to a new gate.
+  m3ClearContainers(["m3-candidate", "m3-evidence"]);
+  m3SetState("m3-candidate-state", "");
+  m3SetState("m3-evidence-state", "");
+  renderM3Run(byId("m3-gate"), null);
+  m3SetState("m3-run-state", "Starting one turn for task " + m3TaskID + " with operation " + operationID + "…");
+  try {
+    const { status, body } = await api("/api/m3/tasks/" + encodeURIComponent(m3TaskID) + "/turns", {
+      method: "POST",
+      body: JSON.stringify({ operation_id: operationID, instruction: instruction })
+    });
+    if ((body.outcome === "started" || body.outcome === "replayed") && body.run && body.run.run_id) {
+      m3RunID = body.run.run_id;
+      renderM3Run(byId("m3-gate"), body.run);
+      m3SetState("m3-run-state", "Run " + m3RunID + " " + body.outcome + " (status " + status + "). Polling GET .../runs/" + m3RunID + " every " + (M3_POLL_INTERVAL_MS / 1000) + " s until the gate leaves running; this is a read poll, not an event stream.");
+      m3SchedulePoll();
+      return;
+    }
+    m3SetState("m3-run-state", m3FailureText(status, body) + " No run was started.");
+  } catch (error) {
+    m3SetState("m3-run-state", "Turn start failed before a state was read: " + error.message + ". No run is shown.");
+  }
+}
+function m3SchedulePoll() {
+  if (m3PollTimer !== null || !m3RunID) return;
+  m3PollTimer = setTimeout(m3PollRun, M3_POLL_INTERVAL_MS);
+}
+async function m3PollRun() {
+  m3PollTimer = null;
+  if (!m3TaskID || !m3RunID) return;
+  const taskID = m3TaskID;
+  const runID = m3RunID;
+  m3PollCount += 1;
+  try {
+    const { status, body } = await api("/api/m3/tasks/" + encodeURIComponent(taskID) + "/runs/" + encodeURIComponent(runID));
+    if (body && body.outcome === "found" && body.run) {
+      renderM3Run(byId("m3-gate"), body.run);
+      const gate = body.run.gate || null;
+      if (m3GateTerminal(gate)) {
+        m3SetState("m3-run-state", "Run " + runID + " gate " + gate.status + " · verification " + (gate.verification || "not recorded") + ". Read the candidate and evidence next; a gate is not a human decision.");
+        return;
+      }
+      if (m3PollCount >= M3_POLL_LIMIT) {
+        m3SetState("m3-run-state", "Stopped polling run " + runID + " after " + M3_POLL_LIMIT + " reads: the gate is still running. Read the run again when the precheck has finished.");
+        return;
+      }
+      m3SetState("m3-run-state", "Run " + runID + " state " + (body.run.state || "unknown") + " · gate " + (gate ? (gate.status || "unknown") : "not recorded") + " (poll " + m3PollCount + ").");
+      m3SchedulePoll();
+      return;
+    }
+    m3SetState("m3-run-state", m3FailureText(status, body) + " Polling stopped.");
+  } catch (error) {
+    m3SetState("m3-run-state", "Run read failed: " + error.message + ". Polling stopped; read the run again to continue.");
+  }
+}
+async function m3ReadCandidate() {
+  if (!m3TaskID) { m3SetState("m3-candidate-state", "Open a task first."); return; }
+  m3SetState("m3-candidate-state", "Reading the live candidate of task " + m3TaskID + "…");
+  try {
+    const { status, body } = await api("/api/m3/tasks/" + encodeURIComponent(m3TaskID) + "/candidate");
+    if (body && body.outcome === "found" && body.candidate) {
+      renderM3Candidate(byId("m3-candidate"), body.candidate);
+      m3SetState("m3-candidate-state", "Candidate read (status " + status + "). " + m3CandidateFacts(body.candidate).join(" · ") + ". The diff is plain text; it is not executed, applied or rendered as HTML here.");
+      return;
+    }
+    m3SetState("m3-candidate-state", m3FailureText(status, body) + " No candidate is shown.");
+  } catch (error) {
+    m3SetState("m3-candidate-state", "Candidate read failed: " + error.message + ".");
+  }
+}
+async function m3ReadEvidence() {
+  if (!m3TaskID) { m3SetState("m3-evidence-state", "Open a task first."); return; }
+  m3SetState("m3-evidence-state", "Reading the five-class evidence of task " + m3TaskID + "…");
+  try {
+    const { status, body } = await api("/api/m3/tasks/" + encodeURIComponent(m3TaskID) + "/evidence");
+    if (body && body.outcome === "evidence" && body.classes && typeof body.classes === "object") {
+      renderM3Evidence(byId("m3-evidence"), body);
+      m3SetState("m3-evidence-state", "Evidence read (status " + status + "): " + Object.keys(body.classes).length + " class(es). Status and digest are the Agent's; content is summarised by top-level key only.");
+      return;
+    }
+    m3SetState("m3-evidence-state", m3FailureText(status, body) + " No evidence is shown.");
+  } catch (error) {
+    m3SetState("m3-evidence-state", "Evidence read failed: " + error.message + ".");
+  }
+}
+// M3 CONTROLLER END
 // ---- Human review surface (#287) ----
 // The page displays the candidate manifest document and, for each mandatory
 // evidence class, the opaque reference and the content the reviewer typed. The
@@ -2318,6 +2701,10 @@ byId("toggle-review").addEventListener("click", () => {
   byId("send-form").addEventListener("submit", sendInput);
   byId("stop").addEventListener("click", stopRun);
   byId("retry-turn").addEventListener("click", retryTurn);
+  byId("m3-open").addEventListener("click", m3OpenTask);
+  byId("m3-turn").addEventListener("click", m3StartTurn);
+  byId("m3-read-candidate").addEventListener("click", m3ReadCandidate);
+  byId("m3-read-evidence").addEventListener("click", m3ReadEvidence);
   byId("review-manifest").addEventListener("input", renderReviewGate);
   for (const cls of REVIEW_EVIDENCE_CLASSES) {
     const input = byId("review-evidence-" + cls.kind);
