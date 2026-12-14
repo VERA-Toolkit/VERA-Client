@@ -104,6 +104,45 @@ func TestRunStreamOrderedDedupedTerminal(t *testing.T) {
 	}
 }
 
+// The M2 tool settlements are ordinary run facts, not protocol violations. A
+// closed event-type table used to reject them as ErrStreamProtocol, which killed
+// the live stream before any tool row could be rendered.
+func TestRunStreamForwardsToolSettlements(t *testing.T) {
+	const callPayload = `{"tool_call_id":"call-1","tool":"read_file","tool_disposition":"executed","output_bytes":12}`
+	const batchPayload = `{"batch_id":"b-1","round":1,"calls":1,"executed":1,"dispositions":{"executed":1}}`
+	host := newM1Host(t, func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+		serveSSE(w,
+			m1SSEFrame("turn.started", 1, m1Event(1, "turn.started", `{"turn_id":"t1"}`)),
+			m1SSEFrame("tool_call.settled", 2, m1Event(2, "tool_call.settled", callPayload)),
+			m1SSEFrame("tool_batch.settled", 3, m1Event(3, "tool_batch.settled", batchPayload)),
+			m1SSEFrame("turn.completed", 4, m1Event(4, "turn.completed", `{"outcome":"completed"}`)),
+		)
+	})
+	stream := openStream(t, host, "r1", 0, "")
+	events := readEvents(t, stream)
+	if len(events) != 4 {
+		t.Fatalf("events = %d, want 4: %+v", len(events), events)
+	}
+	if events[1].Type != RunEventToolCallSettled {
+		t.Fatalf("event 2 type = %q, want %q", events[1].Type, RunEventToolCallSettled)
+	}
+	if events[2].Type != RunEventToolBatchSettled {
+		t.Fatalf("event 3 type = %q, want %q", events[2].Type, RunEventToolBatchSettled)
+	}
+	if string(events[1].Payload) != callPayload {
+		t.Fatalf("call payload = %s, want %s", events[1].Payload, callPayload)
+	}
+	if string(events[2].Payload) != batchPayload {
+		t.Fatalf("batch payload = %s, want %s", events[2].Payload, batchPayload)
+	}
+	if events[1].Type.Terminal() || events[2].Type.Terminal() {
+		t.Fatal("a tool settlement must not be terminal")
+	}
+	if !stream.TerminalSeen() || stream.Truncated() {
+		t.Fatalf("terminal=%v truncated=%v", stream.TerminalSeen(), stream.Truncated())
+	}
+}
+
 func TestRunStreamResumePoint(t *testing.T) {
 	tests := []struct {
 		name        string

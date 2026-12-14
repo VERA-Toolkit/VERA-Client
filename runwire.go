@@ -103,14 +103,22 @@ const (
 	// RunEventTurnUnknown is the terminal event of a run that cannot be
 	// confirmed; the consumer keeps it unknown and never re-runs it.
 	RunEventTurnUnknown RunEventType = "turn.unknown"
+	// RunEventToolCallSettled records one settled tool proposal: the call id,
+	// the tool, its disposition, the reason and the output reference. It is a
+	// fact about the run and never a terminal event.
+	RunEventToolCallSettled RunEventType = "tool_call.settled"
+	// RunEventToolBatchSettled records the per-round batch summary: round,
+	// call count, disposition spread and the partial flag.
+	RunEventToolBatchSettled RunEventType = "tool_batch.settled"
 )
 
-// Valid reports whether t is one of the nine defined event types.
+// Valid reports whether t is one of the eleven defined event types.
 func (t RunEventType) Valid() bool {
 	switch t {
 	case RunEventTurnStarted, RunEventMessageStarted, RunEventMessageDelta,
 		RunEventMessageCompleted, RunEventTurnStopping, RunEventTurnCompleted,
-		RunEventTurnStopped, RunEventTurnFailed, RunEventTurnUnknown:
+		RunEventTurnStopped, RunEventTurnFailed, RunEventTurnUnknown,
+		RunEventToolCallSettled, RunEventToolBatchSettled:
 		return true
 	default:
 		return false
@@ -130,7 +138,8 @@ func (t RunEventType) Terminal() bool {
 
 // RunEvent is one event of the Agent's M1 SSE stream. Payload is the
 // type-specific object; it is passed through, never interpreted here, and it
-// carries no credential, provider frame or tool argument in this batch.
+// carries no credential or provider frame. A tool settlement carries the
+// recorded disposition, reason and output reference, never the tool arguments.
 type RunEvent struct {
 	EventID string          `json:"event_id,omitempty"`
 	RunID   string          `json:"run_id"`
