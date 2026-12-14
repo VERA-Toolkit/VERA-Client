@@ -20,6 +20,7 @@ import { runMarkdownRenderSmoke } from "./markdown-render-smoke.mjs";
 import { runTranscriptRenderSmoke } from "./render-transcript-smoke.mjs";
 import { runRenameRenderSmoke } from "./render-rename-smoke.mjs";
 import { runToolRenderSmoke } from "./render-tool-smoke.mjs";
+import { runM3SurfaceSmoke } from "./render-m3-smoke.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pagePath = resolve(here, "..", "..", "web", "index.html");
@@ -199,6 +200,10 @@ failures.push(...rename.failures);
 // same page; keeping it here means one render-smoke entry covers them.
 const tool = runToolRenderSmoke();
 failures.push(...tool.failures);
+// The M3 task surface (open / turn / gate / candidate / evidence) lives in the
+// same page; its renderer and page wiring stay in this single smoke entry too.
+const m3 = runM3SurfaceSmoke();
+failures.push(...m3.failures);
 
 if (failures.length > 0) {
   console.error("RENDER_SMOKE_FAIL (" + failures.length + " failure(s))");
@@ -210,3 +215,4 @@ console.log("MARKDOWN_RENDER_CHECK_PASS (" + markdown.cases + " cases)");
 console.log("TRANSCRIPT_RENDER_CHECK_PASS (" + transcript.cases + " cases)");
 console.log("RENAME_RENDER_CHECK_PASS (" + rename.cases + " cases)");
 console.log("TOOL_RENDER_CHECK_PASS (" + tool.cases + " cases)");
+console.log("M3_SURFACE_CHECK_PASS (" + m3.cases + " cases)");

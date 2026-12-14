@@ -6,14 +6,36 @@ SPA, no remote font, script or analytics.
 
 The page is served at `/` on `127.0.0.1` only and calls the same-origin
 `/api/*` routes. It uses a compact app shell: a session sidebar, a conversation
-canvas with a composer, and an M3 review drawer opened from the top bar. The
-drawer contains the candidate manifest document, the five mandatory evidence
-reference fields, accept/reject and the decision read-back. An evidence
+canvas with a composer, and a review rail opened from the top bar. The rail holds
+two panels: the M3 controlled-change panel and the human-review decision drawer.
+The decision drawer contains the candidate manifest document, the five mandatory
+evidence reference fields, accept/reject and the decision read-back. An evidence
 reference is displayed as an opaque kind+ref; the page never resolves it to
-content and says that resolution is a later seam. It is visible only when a
+content and says that resolution is a later seam. The page is visible only when a
 local Client host is explicitly started against an Agent development host.
 Every page and response carries `development-only, unauthenticated,
 unisolated`, which is a warning, not a security control.
+
+## M3 controlled change
+
+The M3 panel opens one task against the Agent's `/m3` surface, starts a
+task-bound turn, and reads back what the Agent recorded: the gate
+(`running` / `precheck_failed` / `awaiting_review` / `run_failed` and the rest of
+the closed status vocabulary, printed verbatim with its `verification` enum), the
+candidate diff, and the five evidence classes.
+
+The candidate `diff` is the Agent's text placed with `textContent` inside one
+`<pre>`: it is neither parsed as HTML nor escaped into entities, and the panel
+never writes markup anywhere. Each evidence class shows its `status`; a `digest`
+appears only for a `present` class, and `content` is summarised as top-level keys
+instead of being expanded.
+
+`awaiting_review` is presented as waiting for a human: the panel says no human
+decision has been recorded, and the run's own `state: completed` is shown as a
+run fact only. Tasks, runs, candidates and evidence are Agent process state — an
+Agent restart loses them — and the panel says so rather than implying durable
+storage. A `503 not_configured` answer is shown as "M3 is not configured" and a
+`404 gap` as "the task does not exist"; neither renders an empty task.
 
 Assistant text is rendered as a small Markdown subset: paragraphs and line
 breaks, `#`–`######` headings, bold/italic emphasis, inline and fenced code,
