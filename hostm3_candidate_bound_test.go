@@ -36,12 +36,15 @@ func TestM3CandidateAcceptsAnAnswerAboveTheSharedReviewBound(t *testing.T) {
 }
 
 // TestM3CandidateAboveItsOwnBoundStaysIndeterminate keeps the larger answer
-// fail-closed: it is indeterminate, never a silently truncated diff.
+// fail-closed: it is indeterminate, never a silently truncated diff. The fixture
+// is a COMPLETE, valid candidate, so if the read bound were removed or raised
+// past the answer it would decode as OK and this test would fail: the
+// indeterminate below is caused by the bound, not by a malformed fixture.
 func TestM3CandidateAboveItsOwnBoundStaysIndeterminate(t *testing.T) {
 	fake := newM3FakeAgent(t)
 	diff := strings.Repeat("a", 9<<20)
 	fake.setAnswer(func(_, _ string, _ []byte) (int, string) {
-		return http.StatusOK, `{"outcome":"found","candidate":{"diff":"` + diff + `"}}`
+		return http.StatusOK, `{"outcome":"found","candidate":{"key":{"task_id":"t-1","baseline_commit":"b","repo_ref":"r","write_set_digest":"w","diff_sha256":"d","manifest_sha256":"m"},"manifest":{"task_id":"t-1"},"diff":"` + diff + `","diff_sha256":"d","diff_bytes":9437184,"files":[]}}`
 	})
 	host := newM3TestHost(t, fake.srv)
 	result, err := host.GetM3Candidate(context.Background(), "t-1")
@@ -50,5 +53,11 @@ func TestM3CandidateAboveItsOwnBoundStaysIndeterminate(t *testing.T) {
 	}
 	if result.Kind != M3Indeterminate {
 		t.Fatalf("candidate kind = %v; want indeterminate above the candidate bound", result.Kind)
+	}
+	if result.Detail != "missing_candidate" {
+		t.Fatalf("detail = %q; want missing_candidate (the bound truncated the answer)", result.Detail)
+	}
+	if len(result.Candidate.Diff) != 0 {
+		t.Fatalf("diff bytes = %d; want none from a truncated answer", len(result.Candidate.Diff))
 	}
 }

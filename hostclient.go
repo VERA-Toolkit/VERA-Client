@@ -68,8 +68,16 @@ const (
 // response bound: the by-candidate review answer returns the full record (a
 // 1 MiB candidate manifest plus 256 KiB of evidence content plus the envelope),
 // so the review seam needs more than the ordinary 1 MiB API answer. Every other
-// route stays far below it.
+// route stays far below it, except the M3 candidate read below.
 const maxResponseBytes = MaxReviewResponseBytes
+
+// maxCandidateResponseBytes bounds the M3 candidate read instead of the shared
+// bound. The Agent caps one candidate diff at 4 MiB, and the same answer also
+// carries the manifest, the file list and the key, so a valid candidate can
+// exceed the shared review bound. Twice that cap leaves the envelope room; a
+// larger answer still reads as a fail-closed indeterminate, never as a silently
+// truncated diff.
+const maxCandidateResponseBytes = 8 << 20
 
 // ErrAgentInstanceUnpinned means no Agent instance id has been fixed yet, so no
 // business request may be sent. The local host turns it into a fail-closed
@@ -488,12 +496,6 @@ func (c *HostClient) do(ctx context.Context, method string, u *url.URL, body []b
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	// The Agent caps one candidate diff at 4 MiB, and the same answer also
-	// carries the manifest, the file list and the key, so a valid candidate can
-	// exceed the shared review bound. Twice that cap leaves the envelope room; a
-	// larger answer still reads as a fail-closed indeterminate, never as a
-	// silently truncated diff.
-	const maxCandidateResponseBytes = 8 << 20
 	limit := int64(maxResponseBytes)
 	if strings.HasSuffix(u.Path, "/candidate") {
 		limit = maxCandidateResponseBytes
