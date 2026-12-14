@@ -487,7 +487,7 @@ legend { padding: 0 4px; color: var(--ink-2); font-size: 12px; font-weight: 600;
         <div class="action-row">
           <button id="m3-bind-review" class="btn primary small" type="button">Bind candidate to review</button>
         </div>
-        <p class="hint">Binding carries the live candidate key into the review manifest and the Agent's evidence digests into the five reference fields. It fills no evidence content: that packet text is the reviewer's, not the page's. Once bound, a decision is refused below unless its diff and manifest digests still match.</p>
+        <p class="hint">Binding carries the canonical candidate manifest document into the review manifest and the Agent's evidence digests into the five reference fields. It fills no evidence content: that packet text is the reviewer's, not the page's. Once bound, a decision is refused below unless its diff and manifest digests still match.</p>
         <p class="hint">The gate is the Agent's automatic outcome: <code>running</code>, <code>precheck_failed</code>, <code>awaiting_review</code>, <code>run_failed</code> and the rest of the closed status vocabulary are printed verbatim. <code>awaiting_review</code> is not a completed or accepted change, and this panel records no human decision.</p>
       </div>
     </details>
@@ -2162,7 +2162,7 @@ function renderM3Evidence(container, evidence) {
 }
 // ---- Leg 3: bind the live candidate to the human decision ----
 // m3ReviewBinding turns the Agent's live candidate and five-class evidence into
-// the fields a human decision must carry: the candidate key verbatim, one
+// the fields a human decision must carry: the candidate manifest document verbatim, one
 // reference per class the Agent marks present with a digest, and the classes it
 // cannot bind. It is pure so the smoke can prove the binding without a DOM; a
 // class without a status/digest is reported missing and never invents a
