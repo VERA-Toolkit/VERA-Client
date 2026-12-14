@@ -2168,8 +2168,12 @@ function renderM3Evidence(container, evidence) {
 // class without a status/digest is reported missing and never invents a
 // reference.
 function m3ReviewBinding(candidate, evidence) {
-  const key = candidate && candidate.key && typeof candidate.key === "object" && !Array.isArray(candidate.key)
-    ? candidate.key
+  // The review wire binds the canonical candidate MANIFEST document, not the
+  // candidate key: the Agent re-derives the key (and manifest_sha256) from the
+  // document it receives, and it rejects unknown fields, so sending the key
+  // would be refused as invalid_review_decision.
+  const manifest = candidate && candidate.manifest && typeof candidate.manifest === "object" && !Array.isArray(candidate.manifest)
+    ? candidate.manifest
     : null;
   const classes = evidence && evidence.classes && typeof evidence.classes === "object" ? evidence.classes : {};
   const refs = [];
@@ -2180,14 +2184,16 @@ function m3ReviewBinding(candidate, evidence) {
     if (digest) refs.push({ kind: kind, ref: digest });
     else missing.push(kind);
   }
-  return { manifest: key, refs: refs, missing: missing };
+  return { manifest: manifest, refs: refs, missing: missing };
 }
 function m3ShortDigest(value) {
   return value.length > 12 ? value.slice(0, 12) + "…" : value;
 }
 // m3ReviewBindingMatches compares the manifest this page would submit with the
-// digests recorded when the candidate was bound. The two content digests are
-// the candidate identity the human signed, so a missing or different one is a
+// candidate identity recorded when it was bound. The manifest document itself
+// carries no manifest_sha256 (that digest is derived from the document), so the
+// binding pins the fields the document does carry: the task, the baseline, the
+// write-set digest and the diff digest. A missing or different one is a
 // mismatch with a human-readable reason: submitReview refuses before it sends.
 function m3ReviewBindingMatches(manifest, bound) {
   const record = bound && typeof bound === "object" && !Array.isArray(bound) ? bound : null;
@@ -2195,7 +2201,7 @@ function m3ReviewBindingMatches(manifest, bound) {
   if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
     return { ok: false, reason: "The candidate manifest is not one JSON object, so it does not match the bound candidate." };
   }
-  for (const field of ["diff_sha256", "manifest_sha256"]) {
+  for (const field of ["task_id", "baseline_commit", "write_set_digest", "diff_sha256"]) {
     const boundValue = typeof record[field] === "string" ? record[field].trim() : "";
     if (!boundValue) {
       return { ok: false, reason: "The binding carries no " + field + ", so it does not match the bound candidate." };
@@ -2412,13 +2418,16 @@ function m3BindReview() {
   const binding = m3ReviewBinding(m3Candidate, m3Evidence);
   const manifest = binding.manifest;
   const diffSHA = manifest && typeof manifest.diff_sha256 === "string" ? manifest.diff_sha256.trim() : "";
-  const manifestSHA = manifest && typeof manifest.manifest_sha256 === "string" ? manifest.manifest_sha256.trim() : "";
-  if (!diffSHA || !manifestSHA) {
-    m3SetState("m3-state", "The candidate key carries no diff_sha256/manifest_sha256, so it cannot be bound to a review decision. Read the candidate again.");
+  const taskID = manifest && typeof manifest.task_id === "string" ? manifest.task_id.trim() : "";
+  const baseline = manifest && typeof manifest.baseline_commit === "string" ? manifest.baseline_commit.trim() : "";
+  const writeSet = manifest && typeof manifest.write_set_digest === "string" ? manifest.write_set_digest.trim() : "";
+  if (!diffSHA || !taskID || !baseline || !writeSet) {
+    m3SetState("m3-state", "The candidate manifest carries no task_id/baseline_commit/write_set_digest/diff_sha256, so it cannot be bound to a review decision. Read the candidate again.");
     return;
   }
-  // The manifest is the Agent's candidate key, not a page-built document: it is
-  // written without pretty printing and keeps the Agent's key order.
+  // The manifest is the Agent's canonical candidate document, not a page-built
+  // one: it is written without pretty printing. The Agent re-encodes it, so key
+  // order is not a fact this page has to preserve.
   byId("review-manifest").value = JSON.stringify(manifest);
   const refByKind = {};
   for (const item of binding.refs) refByKind[item.kind] = item.ref;
@@ -2430,11 +2439,11 @@ function m3BindReview() {
     const input = byId("review-evidence-" + kind);
     if (input) input.value = refByKind[kind] || "";
   }
-  m3ReviewBound = { diff_sha256: diffSHA, manifest_sha256: manifestSHA };
+  m3ReviewBound = { task_id: taskID, baseline_commit: baseline, write_set_digest: writeSet, diff_sha256: diffSHA };
   m3OpenReviewDrawer();
   renderReviewGate();
-  const taskID = typeof manifest.task_id === "string" && manifest.task_id ? manifest.task_id : "unknown task";
-  byId("review-state").textContent = "Candidate " + m3ShortDigest(manifestSHA) + " is bound from this page. The manifest and the five reference fields were filled from the Agent; the evidence content and the decision are still yours, and a decision for a different candidate is refused before it is sent.";
+  const keySHA = m3Candidate && m3Candidate.key && typeof m3Candidate.key.manifest_sha256 === "string" ? m3Candidate.key.manifest_sha256 : "";
+  byId("review-state").textContent = "Candidate " + m3ShortDigest(diffSHA) + (keySHA ? " (manifest " + m3ShortDigest(keySHA) + ")" : "") + " is bound from this page. The manifest and the five reference fields were filled from the Agent; the evidence content and the decision are still yours, and a decision for a different candidate is refused before it is sent.";
   m3SetState("m3-state", "Bound " + taskID + " · diff " + m3ShortDigest(diffSHA) + " · evidence present " + binding.refs.length + "/5. The manifest and references are filled; the evidence content and the decision are still yours.");
 }
 // M3 CONTROLLER END

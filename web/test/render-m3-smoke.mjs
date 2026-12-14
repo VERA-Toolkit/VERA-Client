@@ -274,9 +274,9 @@ export function runM3SurfaceSmoke() {
   expect("the whole page never writes markup", !/innerHTML|outerHTML|insertAdjacentHTML/.test(page));
 
   // 10. Leg 3 binding (ticket #503): the human decision is bound to the Agent's
-  // live candidate key, field for field, and to one reference per evidence class
-  // the Agent marks present with a digest. A missing, stale or digest-less class
-  // is named missing and never invents a reference.
+  // live candidate MANIFEST document, field for field, and to one reference per
+  // evidence class the Agent marks present with a digest. A missing, stale or
+  // digest-less class is named missing and never invents a reference.
   const boundKey = {
     task_id: "t-1",
     baseline_commit: "b".repeat(40),
@@ -285,9 +285,23 @@ export function runM3SurfaceSmoke() {
     diff_sha256: "d".repeat(64),
     manifest_sha256: "e".repeat(64),
   };
+  const boundManifest = {
+    schema_version: 1,
+    task_id: "t-1",
+    repo_ref: "vera-agent",
+    baseline_commit: "b".repeat(40),
+    single_repo: true,
+    gitlink_bump_included: false,
+    write_set_digest: "sha256:write-set",
+    write_set_allow: ["greeting.go"],
+    default_excluded: [".git/"],
+    files: [],
+    diff_sha256: boundKey.diff_sha256,
+    diff_bytes: 338,
+  };
   const liveCandidate = {
     key: boundKey,
-    manifest: { task_id: "t-1" },
+    manifest: boundManifest,
     diff: "diff --git a/greeting.go b/greeting.go\n",
     diff_sha256: boundKey.diff_sha256,
     diff_bytes: 338,
@@ -307,10 +321,10 @@ export function runM3SurfaceSmoke() {
   };
   const bound = m3.m3ReviewBinding(liveCandidate, liveEvidence);
   expect(
-    "binding carries the candidate key field for field",
+    "binding carries the candidate manifest document field for field",
     bound.manifest !== null &&
-      JSON.stringify(Object.keys(bound.manifest)) === JSON.stringify(Object.keys(boundKey)) &&
-      Object.keys(boundKey).every((field) => JSON.stringify(bound.manifest[field]) === JSON.stringify(boundKey[field])),
+      JSON.stringify(Object.keys(bound.manifest)) === JSON.stringify(Object.keys(boundManifest)) &&
+      Object.keys(boundManifest).every((field) => JSON.stringify(bound.manifest[field]) === JSON.stringify(boundManifest[field])),
   );
   expect(
     "binding takes exactly the present+digest classes",
@@ -335,31 +349,37 @@ export function runM3SurfaceSmoke() {
   );
 
   // 11. Leg 3 guard: a decision is sent only while the manifest still carries the
-  // diff and manifest digests of the bound candidate. Every mismatch or missing
-  // field is refused with a reason that says it does not match.
-  const boundDigests = { diff_sha256: boundKey.diff_sha256, manifest_sha256: boundKey.manifest_sha256 };
-  const matchingManifest = { task_id: "t-1", diff_sha256: boundKey.diff_sha256, manifest_sha256: boundKey.manifest_sha256 };
+  // identity of the bound candidate. The document has no manifest_sha256 (that
+  // digest is derived from the document), so the guard pins the fields it does
+  // carry. Every mismatch or missing field is refused with a reason.
+  const boundIdentity = {
+    task_id: boundManifest.task_id,
+    baseline_commit: boundManifest.baseline_commit,
+    write_set_digest: boundManifest.write_set_digest,
+    diff_sha256: boundManifest.diff_sha256,
+  };
   expect(
     "a matching manifest passes the binding guard",
-    m3.m3ReviewBindingMatches(matchingManifest, boundDigests).ok === true,
+    m3.m3ReviewBindingMatches(boundManifest, boundIdentity).ok === true,
   );
-  const diffMismatch = m3.m3ReviewBindingMatches({ ...matchingManifest, diff_sha256: "f".repeat(64) }, boundDigests);
+  const diffMismatch = m3.m3ReviewBindingMatches({ ...boundManifest, diff_sha256: "f".repeat(64) }, boundIdentity);
   expect("a different diff does not pass the guard", diffMismatch.ok === false);
   expect(
     "a diff mismatch says it does not match",
     diffMismatch.reason.includes("does not match") && diffMismatch.reason.includes("diff_sha256"),
   );
-  const manifestMismatch = m3.m3ReviewBindingMatches({ ...matchingManifest, manifest_sha256: "a".repeat(64) }, boundDigests);
-  expect("a different manifest does not pass the guard", manifestMismatch.ok === false);
+  const taskMismatch = m3.m3ReviewBindingMatches({ ...boundManifest, task_id: "t-2" }, boundIdentity);
   expect(
-    "a manifest mismatch says it does not match",
-    manifestMismatch.reason.includes("does not match") && manifestMismatch.reason.includes("manifest_sha256"),
+    "a different task does not pass the guard",
+    taskMismatch.ok === false && taskMismatch.reason.includes("does not match") && taskMismatch.reason.includes("task_id"),
   );
-  const missingDiff = m3.m3ReviewBindingMatches({ task_id: "t-1", manifest_sha256: boundKey.manifest_sha256 }, boundDigests);
+  const baselineMismatch = m3.m3ReviewBindingMatches({ ...boundManifest, baseline_commit: "c".repeat(40) }, boundIdentity);
+  expect("a different baseline does not pass the guard", baselineMismatch.ok === false);
+  const writeSetMismatch = m3.m3ReviewBindingMatches({ ...boundManifest, write_set_digest: "sha256:other" }, boundIdentity);
+  expect("a different write set does not pass the guard", writeSetMismatch.ok === false);
+  const missingDiff = m3.m3ReviewBindingMatches({ task_id: "t-1", baseline_commit: boundManifest.baseline_commit, write_set_digest: boundManifest.write_set_digest }, boundIdentity);
   expect("a manifest without diff_sha256 does not pass", missingDiff.ok === false && missingDiff.reason.includes("does not match"));
-  const missingManifest = m3.m3ReviewBindingMatches({ task_id: "t-1", diff_sha256: boundKey.diff_sha256 }, boundDigests);
-  expect("a manifest without manifest_sha256 does not pass", missingManifest.ok === false && missingManifest.reason.includes("does not match"));
-  expect("no JSON manifest does not pass the guard", m3.m3ReviewBindingMatches(null, boundDigests).ok === false);
+  expect("no JSON manifest does not pass the guard", m3.m3ReviewBindingMatches(null, boundIdentity).ok === false);
 
   // 12. Leg 3 page wiring: the bind control writes the Agent's key into
   // #review-manifest and the digests into the five reference fields, records the
@@ -374,14 +394,15 @@ export function runM3SurfaceSmoke() {
   const bindSource = bindStart >= 0 && bindEnd > bindStart ? page.slice(bindStart, bindEnd) : "";
   expect("the bind handler is present", bindSource.length > 0);
   expect(
-    "binding writes the candidate key into #review-manifest",
+    "binding writes the candidate manifest document into #review-manifest",
     bindSource.includes('byId("review-manifest").value = JSON.stringify(manifest)'),
   );
   expect("binding writes the class reference fields", /input\.value = refByKind\[kind\] \|\| ""/.test(bindSource));
   expect("binding never writes an evidence content field", bindSource.length > 0 && !bindSource.includes("review-evidence-content"));
   expect(
-    "binding records the two candidate digests in page memory",
-    bindSource.includes("m3ReviewBound = {") && bindSource.includes("diff_sha256: diffSHA") && bindSource.includes("manifest_sha256: manifestSHA"),
+    "binding records the candidate identity in page memory",
+    bindSource.includes("m3ReviewBound = {") && bindSource.includes("task_id: taskID") &&
+      bindSource.includes("diff_sha256: diffSHA") && bindSource.includes("write_set_digest: writeSet"),
   );
   expect("binding opens the review drawer", bindSource.includes("m3OpenReviewDrawer()"));
   expect("binding refuses before a candidate read", bindSource.includes('"Read the candidate first."'));
@@ -414,3 +435,4 @@ if (isMain) {
   }
   console.log("M3_SURFACE_CHECK_PASS (" + cases + " cases)");
 }
+
