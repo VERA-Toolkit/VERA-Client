@@ -231,6 +231,9 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 }
 .turn .user-body.pending-send { color: var(--ink-2); border-left-color: var(--accent); }
 .turn .input-state { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
+.turn .tool-call,
+.turn .tool-batch { margin: 8px 0 0; padding: 6px 9px; border: 1px solid var(--line); border-radius: 6px; background: rgba(12, 16, 22, .55); font: 11px/1.45 var(--mono); color: var(--ink-2); word-break: break-word; }
+.turn .tool-batch { color: var(--muted); }
 .assistant > :first-child { margin-top: 0; }
 .assistant > :last-child { margin-bottom: 0; }
 .assistant p { margin: 0 0 0.7em; }
@@ -1255,10 +1258,10 @@ function retryTurn() {
   startTurn(pending.session_id, pending.input_operation_id, pending.operation_id);
 }
 function ensureRun(runID, sessionID, turnID) {
-  if (!runID) return { runId: "", sessionId: sessionID, turnId: turnID, state: "unknown", text: "", terminal: true, truncated: 0 };
+  if (!runID) return { runId: "", sessionId: sessionID, turnId: turnID, state: "unknown", text: "", terminal: true, truncated: 0, toolRows: [] };
   let run = runs.get(runID);
   if (!run) {
-    run = { runId: runID, sessionId: sessionID, turnId: turnID, state: "streaming", text: "", terminal: false, truncated: 0, lastSeq: 0, stopOperationID: "" };
+    run = { runId: runID, sessionId: sessionID, turnId: turnID, state: "streaming", text: "", terminal: false, truncated: 0, lastSeq: 0, stopOperationID: "", toolRows: [] };
     runs.set(runID, run);
   }
   if (turnID) run.turnId = turnID;
@@ -1361,12 +1364,12 @@ function renderConversation() {
     }
     if (!text && live) { text = live.text; streaming = !live.terminal; }
     if (!text && !live && turn.state && !isTerminalState(turn.state)) { streaming = true; }
-    transcript.append(renderTurn(turn, text, streaming, inputFor(selected, turn.input_operation_id), inputRead));
+    transcript.append(renderTurn(turn, text, streaming, inputFor(selected, turn.input_operation_id), inputRead, live ? live.toolRows : []));
   }
   for (const run of liveRuns) {
     if (seenRuns.has(run.runId)) continue;
     const turn = { turn_id: run.turnId || "(pending)", run_id: run.runId, session_id: run.sessionId, input_operation_id: run.inputOperationId || "", state: run.state };
-    transcript.append(renderTurn(turn, run.text, !run.terminal, inputFor(selected, run.inputOperationId), inputRead));
+    transcript.append(renderTurn(turn, run.text, !run.terminal, inputFor(selected, run.inputOperationId), inputRead, run.toolRows));
   }
   const looseInputs = looseInputsFor(selected, turns, liveRuns);
   for (const input of looseInputs) transcript.append(renderUnassociatedInput(input, optimisticInputs.has(input.operation_id)));
@@ -1715,7 +1718,7 @@ function renderAssistantMessage(text, streaming) {
   built.column.append(body);
   return built.message;
 }
-function renderTurn(turn, text, streaming, input, inputState) {
+function renderTurn(turn, text, streaming, input, inputState, toolRows) {
   const article = document.createElement("article");
   article.className = "turn";
   const meta = document.createElement("p");
@@ -1725,6 +1728,10 @@ function renderTurn(turn, text, streaming, input, inputState) {
   const userInput = input || (turn.input_operation_id ? { operation_id: turn.input_operation_id } : null);
   article.append(renderUserMessage(userInput, inputState === undefined ? "not-read" : inputState));
   article.append(renderAssistantMessage(text, streaming));
+  for (const record of toolRows || []) {
+    const row = renderToolRow(record);
+    if (row) article.append(row);
+  }
   return article;
 }
 // renderUnassociatedInput shows an admitted input that no loaded turn or live run
@@ -1748,6 +1755,48 @@ function renderUnassociatedInput(input, acceptedHere) {
   article.append(note);
   return article;
 }
+// TOOL RENDERER START
+// The Agent records one tool_call.settled per proposal and one tool_batch.settled
+// per round. The page renders the recorded facts only: it never re-derives a
+// success. A denied, cancelled, unknown or partial proposal keeps its own words,
+// and partial is always spelled out next to the batch.
+function toolDispositionOf(payload) {
+  const disposition = payload && typeof payload.tool_disposition === "string" ? payload.tool_disposition : "";
+  return disposition || "unknown";
+}
+function renderToolCall(payload) {
+  const record = payload || {};
+  const disposition = toolDispositionOf(record);
+  const row = document.createElement("p");
+  row.className = "tool-call tool-" + disposition;
+  const parts = [typeof record.tool === "string" && record.tool ? record.tool : "(unnamed tool)", disposition];
+  if (typeof record.reason === "string" && record.reason) parts.push(record.reason);
+  if (typeof record.output_bytes === "number" && record.output_bytes > 0) parts.push(record.output_bytes + " B");
+  if (typeof record.output_ref === "string" && record.output_ref) parts.push(record.output_ref);
+  if (typeof record.tool_call_id === "string" && record.tool_call_id) parts.push(record.tool_call_id);
+  if (record.partial === true) parts.push("partial");
+  row.textContent = "tool · " + parts.join(" · ");
+  return row;
+}
+function renderToolBatch(payload) {
+  const record = payload || {};
+  const row = document.createElement("p");
+  row.className = "tool-batch";
+  const counts = record.dispositions && typeof record.dispositions === "object" ? record.dispositions : {};
+  const keys = Object.keys(counts).sort();
+  const spread = keys.length > 0 ? keys.map((key) => key + " " + counts[key]).join(", ") : "no disposition recorded";
+  const round = typeof record.round === "number" ? record.round : "?";
+  const calls = typeof record.calls === "number" ? record.calls : 0;
+  const executed = typeof record.executed === "number" ? record.executed : 0;
+  row.textContent = "tool batch · round " + round + " · " + calls + " call(s) · executed " + executed + " · " + spread + (record.partial === true ? " · partial" : "");
+  return row;
+}
+function renderToolRow(record) {
+  if (!record || typeof record !== "object") return null;
+  if (record.kind === "batch") return renderToolBatch(record.payload);
+  return renderToolCall(record.payload);
+}
+// TOOL RENDERER END
 // TRANSCRIPT RENDERER END
 function openRunStream(runID, sessionID, afterSeq) {
   if (!runID || streams.has(runID)) return;
@@ -1755,7 +1804,7 @@ function openRunStream(runID, sessionID, afterSeq) {
   const suffix = afterSeq > 0 ? "?after_seq=" + encodeURIComponent(String(afterSeq)) : "";
   const es = new EventSource("/api/runs/" + encodeURIComponent(runID) + "/events" + suffix);
   streams.set(runID, es);
-  const names = ["turn.started", "message.started", "message.delta", "message.completed", "turn.stopping", "turn.completed", "turn.stopped", "turn.failed", "turn.unknown"];
+  const names = ["turn.started", "message.started", "message.delta", "message.completed", "tool_call.settled", "tool_batch.settled", "turn.stopping", "turn.completed", "turn.stopped", "turn.failed", "turn.unknown"];
   for (const name of names) {
     es.addEventListener(name, (event) => handleRunEvent(runID, name, event));
   }
@@ -1782,6 +1831,10 @@ function handleRunEvent(runID, name, event) {
     run.text += text;
   } else if (name === "message.completed") {
     run.state = "streaming";
+  } else if (name === "tool_call.settled" || name === "tool_batch.settled") {
+    // Each settlement keeps its arrival order; the renderer prints the recorded
+    // disposition instead of inferring one.
+    run.toolRows.push({ kind: name === "tool_batch.settled" ? "batch" : "call", payload: payload });
   } else if (name === "turn.stopping") {
     run.state = "stopping";
     if (selected === run.sessionId) byId("stop-state").textContent = "Stop accepted; waiting for the Agent to confirm the run actually stopped.";
