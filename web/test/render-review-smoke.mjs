@@ -19,6 +19,7 @@ import { fileURLToPath } from "node:url";
 import { runMarkdownRenderSmoke } from "./markdown-render-smoke.mjs";
 import { runTranscriptRenderSmoke } from "./render-transcript-smoke.mjs";
 import { runRenameRenderSmoke } from "./render-rename-smoke.mjs";
+import { runToolRenderSmoke } from "./render-tool-smoke.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pagePath = resolve(here, "..", "..", "web", "index.html");
@@ -194,6 +195,10 @@ failures.push(...transcript.failures);
 // because a save awaits the host, so this smoke is awaited too.
 const rename = await runRenameRenderSmoke();
 failures.push(...rename.failures);
+// The M2 tool-lifecycle renderer and its two event subscriptions live in the
+// same page; keeping it here means one render-smoke entry covers them.
+const tool = runToolRenderSmoke();
+failures.push(...tool.failures);
 
 if (failures.length > 0) {
   console.error("RENDER_SMOKE_FAIL (" + failures.length + " failure(s))");
@@ -204,3 +209,4 @@ console.log("RENDER_CHECK_PASS (full, summary, stale, empty evidence)");
 console.log("MARKDOWN_RENDER_CHECK_PASS (" + markdown.cases + " cases)");
 console.log("TRANSCRIPT_RENDER_CHECK_PASS (" + transcript.cases + " cases)");
 console.log("RENAME_RENDER_CHECK_PASS (" + rename.cases + " cases)");
+console.log("TOOL_RENDER_CHECK_PASS (" + tool.cases + " cases)");
