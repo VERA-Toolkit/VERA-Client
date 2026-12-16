@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	client "github.com/VERA-Toolkit/VERA-Client"
+	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
 // The M3 human review surface is the local seam of ticket #287: it forwards one
@@ -188,7 +189,7 @@ func (h *handler) createReviewDecision(w http.ResponseWriter, r *http.Request) {
 		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_candidate_manifest")
 		return
 	}
-	if req.Decision != "accept" && req.Decision != "reject" {
+	if !contracts.Decision(req.Decision).Valid() {
 		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_decision")
 		return
 	}
@@ -202,7 +203,7 @@ func (h *handler) createReviewDecision(w http.ResponseWriter, r *http.Request) {
 		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_reason")
 		return
 	}
-	if req.Decision == "reject" && trimmedReason == "" {
+	if contracts.Decision(req.Decision) == contracts.DecisionReject && trimmedReason == "" {
 		writeRefused(w, http.StatusBadRequest, "invalid", "missing_reason")
 		return
 	}
@@ -397,7 +398,7 @@ func normalizeReviewEvidence(refs []reviewEvidenceWire, decision string) ([]clie
 		classes[kind] = true
 		evidence = append(evidence, client.ReviewEvidenceRef{Kind: kind, Ref: trimmed, Content: ref.Content})
 	}
-	if decision == "accept" {
+	if contracts.Decision(decision) == contracts.DecisionAccept {
 		for _, kind := range client.ReviewEvidenceKinds() {
 			if !classes[kind] {
 				return nil, "missing_evidence_class"

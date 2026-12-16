@@ -17,32 +17,39 @@ import (
 // protocol failure; the client never synthesizes one and never accepts one.
 func TestRunStreamIdentityIsEnforced(t *testing.T) {
 	tests := []struct {
-		name  string
-		frame string
+		name    string
+		frame   string
+		wantErr string
 	}{
 		{
-			name:  "missing run id",
-			frame: m1SSEFrame("turn.started", 1, `{"event_id":"r1:1","seq":1,"type":"turn.started"}`),
+			name:    "missing run id",
+			frame:   m1SSEFrame("turn.started", 1, `{"event_id":"r1:1","turn_id":"t1","seq":1,"type":"turn.started","at":"2026-01-01T00:00:00Z","payload":{}}`),
+			wantErr: "run_id",
 		},
 		{
-			name:  "wrong run id",
-			frame: m1SSEFrame("turn.started", 1, `{"event_id":"r1:1","run_id":"other","seq":1,"type":"turn.started"}`),
+			name:    "wrong run id",
+			frame:   m1SSEFrame("turn.started", 1, `{"event_id":"other:1","run_id":"other","turn_id":"t1","seq":1,"type":"turn.started","at":"2026-01-01T00:00:00Z","payload":{}}`),
+			wantErr: "names run",
 		},
 		{
-			name:  "missing event id",
-			frame: m1SSEFrame("turn.started", 1, `{"run_id":"r1","seq":1,"type":"turn.started"}`),
+			name:    "missing event id",
+			frame:   m1SSEFrame("turn.started", 1, `{"run_id":"r1","turn_id":"t1","seq":1,"type":"turn.started","at":"2026-01-01T00:00:00Z","payload":{}}`),
+			wantErr: "event_id",
 		},
 		{
-			name:  "event id for another seq",
-			frame: m1SSEFrame("turn.started", 1, `{"event_id":"r1:2","run_id":"r1","seq":1,"type":"turn.started"}`),
+			name:    "event id for another seq",
+			frame:   m1SSEFrame("turn.started", 1, `{"event_id":"r1:2","run_id":"r1","turn_id":"t1","seq":1,"type":"turn.started","at":"2026-01-01T00:00:00Z","payload":{}}`),
+			wantErr: "must equal",
 		},
 		{
-			name:  "event id for another run",
-			frame: m1SSEFrame("turn.started", 1, `{"event_id":"other:1","run_id":"r1","seq":1,"type":"turn.started"}`),
+			name:    "event id for another run",
+			frame:   m1SSEFrame("turn.started", 1, `{"event_id":"other:1","run_id":"r1","turn_id":"t1","seq":1,"type":"turn.started","at":"2026-01-01T00:00:00Z","payload":{}}`),
+			wantErr: "must equal",
 		},
 		{
-			name:  "frame id mismatch",
-			frame: "id: 2\nevent: turn.started\ndata: {\"event_id\":\"r1:1\",\"run_id\":\"r1\",\"seq\":1,\"type\":\"turn.started\"}\n\n",
+			name:    "frame id mismatch",
+			frame:   "id: 2\nevent: turn.started\ndata: " + m1Event(1, "turn.started", `{}`) + "\n\n",
+			wantErr: "frame id",
 		},
 	}
 	for _, tt := range tests {
@@ -51,8 +58,12 @@ func TestRunStreamIdentityIsEnforced(t *testing.T) {
 				serveSSE(w, tt.frame)
 			})
 			stream := openStream(t, host, "r1", 0, "")
-			if _, err := stream.Next(); !errors.Is(err, ErrStreamProtocol) {
+			_, err := stream.Next()
+			if !errors.Is(err, ErrStreamProtocol) {
 				t.Fatalf("Next error = %v, want ErrStreamProtocol", err)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("Next error = %v, want the %q branch", err, tt.wantErr)
 			}
 		})
 	}
