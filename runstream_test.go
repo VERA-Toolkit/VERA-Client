@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -319,14 +320,32 @@ func TestRunStreamOpenRefusedAndUnknown(t *testing.T) {
 
 func TestRunStreamProtocolErrors(t *testing.T) {
 	tests := []struct {
-		name  string
-		frame string
+		name    string
+		frame   string
+		wantErr string
 	}{
-		{"wrong run", m1SSEFrame("turn.started", 1, `{"run_id":"other","seq":1,"type":"turn.started"}`)},
-		{"unknown type", m1SSEFrame("turn.exploded", 1, `{"run_id":"r1","seq":1,"type":"turn.exploded"}`)},
-		{"zero seq", m1SSEFrame("turn.started", 0, `{"run_id":"r1","seq":0,"type":"turn.started"}`)},
-		{"bad json", m1SSEFrame("turn.started", 1, `not-json`)},
-		{"mismatched name", m1SSEFrame("message.delta", 1, `{"run_id":"r1","seq":1,"type":"turn.started"}`)},
+		{
+			"wrong run",
+			m1SSEFrame("turn.started", 1, `{"event_id":"other:1","run_id":"other","turn_id":"t1","seq":1,"type":"turn.started","at":"2026-01-01T00:00:00Z","payload":{}}`),
+			"names run",
+		},
+		{
+			"zero seq",
+			m1SSEFrame("turn.started", 0, `{"event_id":"r1:0","run_id":"r1","turn_id":"t1","seq":0,"type":"turn.started","at":"2026-01-01T00:00:00Z","payload":{}}`),
+			"must be positive",
+		},
+		{"bad json", m1SSEFrame("turn.started", 1, `not-json`), "not a JSON object"},
+		{"mismatched name", m1SSEFrame("message.delta", 1, m1Event(1, "turn.started", `{}`)), "frame event name"},
+		{
+			"missing turn id",
+			m1SSEFrame("turn.started", 1, `{"event_id":"r1:1","run_id":"r1","seq":1,"type":"turn.started","at":"2026-01-01T00:00:00Z","payload":{}}`),
+			"turn_id",
+		},
+		{
+			"bad timestamp",
+			m1SSEFrame("turn.started", 1, `{"event_id":"r1:1","run_id":"r1","turn_id":"t1","seq":1,"type":"turn.started","at":"not-a-time","payload":{}}`),
+			"RFC 3339",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -337,6 +356,9 @@ func TestRunStreamProtocolErrors(t *testing.T) {
 			_, err := stream.Next()
 			if !errors.Is(err, ErrStreamProtocol) {
 				t.Fatalf("error = %v, want ErrStreamProtocol", err)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("error = %v, want the %q branch", err, tt.wantErr)
 			}
 		})
 	}

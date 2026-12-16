@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+
+	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
 // The M1 turn/run seam is the Client's half of the M1 Client-Agent contract
@@ -33,122 +35,77 @@ import (
 // payloads that carry no inline final text, and Stop answers of the form
 // {"outcome":...,"run":{"run_id","state"}}.
 
-// RunState is one M1 run state. The set is closed. A terminal state is the
-// consumer's end state; it never moves again.
-type RunState string
+// RunState is one M1 run state. The type, its closed set, and the Valid,
+// Terminal and Active predicates are owned by the shared contracts package.
+// A terminal state is the consumer's end state; it never moves again.
+type RunState = contracts.RunState
 
 const (
 	// RunStateTurnStarted means the run exists and the turn has started.
-	RunStateTurnStarted RunState = "turn-started"
+	RunStateTurnStarted = contracts.RunStateTurnStarted
 	// RunStateStreaming means assistant text is being produced.
-	RunStateStreaming RunState = "streaming"
+	RunStateStreaming = contracts.RunStateStreaming
 	// RunStateStopping means a Stop request was accepted but actual stopping is
 	// not proven yet.
-	RunStateStopping RunState = "stopping"
+	RunStateStopping = contracts.RunStateStopping
 	// RunStateCompleted means the turn finished normally.
-	RunStateCompleted RunState = "completed"
+	RunStateCompleted = contracts.RunStateCompleted
 	// RunStateStopped means Stop took effect and the turn ended.
-	RunStateStopped RunState = "stopped"
+	RunStateStopped = contracts.RunStateStopped
 	// RunStateFailed means the turn failed.
-	RunStateFailed RunState = "failed"
+	RunStateFailed = contracts.RunStateFailed
 	// RunStateUnknown means the run could not be confirmed either way. It is
 	// terminal for the consumer and is never auto-retried.
-	RunStateUnknown RunState = "unknown"
+	RunStateUnknown = contracts.RunStateUnknown
 )
 
-// Valid reports whether s is one of the seven defined M1 run states.
-func (s RunState) Valid() bool {
-	switch s {
-	case RunStateTurnStarted, RunStateStreaming, RunStateStopping,
-		RunStateCompleted, RunStateStopped, RunStateFailed, RunStateUnknown:
-		return true
-	default:
-		return false
-	}
-}
-
-// Terminal reports whether s ends the consumer's run. completed, stopped,
-// failed and unknown are terminal; the rest are active.
-func (s RunState) Terminal() bool {
-	switch s {
-	case RunStateCompleted, RunStateStopped, RunStateFailed, RunStateUnknown:
-		return true
-	default:
-		return false
-	}
-}
-
-// RunEventType is the minimal VERA event type of one run stream. External
-// protocols (for example AG-UI) are deliberately not mapped in this batch.
-type RunEventType string
+// RunEventType is the VERA event type of one run stream, owned by the shared
+// contracts package. External protocols (for example AG-UI) are deliberately
+// not mapped in this batch. Valid and Terminal follow the contracts vocabulary;
+// an unknown type is a forward-compatible, non-terminal event.
+type RunEventType = contracts.EventType
 
 const (
 	// RunEventTurnStarted means the run and turn were established.
-	RunEventTurnStarted RunEventType = "turn.started"
+	RunEventTurnStarted = contracts.EventTurnStarted
 	// RunEventMessageStarted means an assistant message began.
-	RunEventMessageStarted RunEventType = "message.started"
+	RunEventMessageStarted = contracts.EventMessageStarted
 	// RunEventMessageDelta carries an append-only text increment.
-	RunEventMessageDelta RunEventType = "message.delta"
+	RunEventMessageDelta = contracts.EventMessageDelta
 	// RunEventMessageCompleted carries the final digest and length. The final
 	// text is a durable message fact, not an inline SSE field.
-	RunEventMessageCompleted RunEventType = "message.completed"
+	RunEventMessageCompleted = contracts.EventMessageCompleted
 	// RunEventTurnStopping means a Stop request was accepted.
-	RunEventTurnStopping RunEventType = "turn.stopping"
+	RunEventTurnStopping = contracts.EventTurnStopping
 	// RunEventTurnCompleted is the normal terminal event.
-	RunEventTurnCompleted RunEventType = "turn.completed"
+	RunEventTurnCompleted = contracts.EventTurnCompleted
 	// RunEventTurnStopped is the terminal event of a stopped turn.
-	RunEventTurnStopped RunEventType = "turn.stopped"
+	RunEventTurnStopped = contracts.EventTurnStopped
 	// RunEventTurnFailed is the terminal event of a failed turn.
-	RunEventTurnFailed RunEventType = "turn.failed"
+	RunEventTurnFailed = contracts.EventTurnFailed
 	// RunEventTurnUnknown is the terminal event of a run that cannot be
 	// confirmed; the consumer keeps it unknown and never re-runs it.
-	RunEventTurnUnknown RunEventType = "turn.unknown"
+	RunEventTurnUnknown = contracts.EventTurnUnknown
 	// RunEventToolCallSettled records one settled tool proposal: the call id,
 	// the tool, its disposition, the reason and the output reference. It is a
 	// fact about the run and never a terminal event.
-	RunEventToolCallSettled RunEventType = "tool_call.settled"
+	RunEventToolCallSettled = contracts.EventToolCallSettled
 	// RunEventToolBatchSettled records the per-round batch summary: round,
 	// call count, disposition spread and the partial flag.
-	RunEventToolBatchSettled RunEventType = "tool_batch.settled"
+	RunEventToolBatchSettled = contracts.EventToolBatchSettled
+	// RunEventContextCompacted records one append-only derived context segment.
+	RunEventContextCompacted = contracts.EventContextCompacted
+	// RunEventContextCompactionFailed records a failed compaction attempt.
+	RunEventContextCompactionFailed = contracts.EventContextCompactionFailed
 )
 
-// Valid reports whether t is one of the eleven defined event types.
-func (t RunEventType) Valid() bool {
-	switch t {
-	case RunEventTurnStarted, RunEventMessageStarted, RunEventMessageDelta,
-		RunEventMessageCompleted, RunEventTurnStopping, RunEventTurnCompleted,
-		RunEventTurnStopped, RunEventTurnFailed, RunEventTurnUnknown,
-		RunEventToolCallSettled, RunEventToolBatchSettled:
-		return true
-	default:
-		return false
-	}
-}
-
-// Terminal reports whether t ends the run stream. A run has at most one
-// terminal event and it is always the last event.
-func (t RunEventType) Terminal() bool {
-	switch t {
-	case RunEventTurnCompleted, RunEventTurnStopped, RunEventTurnFailed, RunEventTurnUnknown:
-		return true
-	default:
-		return false
-	}
-}
-
-// RunEvent is one event of the Agent's M1 SSE stream. Payload is the
-// type-specific object; it is passed through, never interpreted here, and it
-// carries no credential or provider frame. A tool settlement carries the
-// recorded disposition, reason and output reference, never the tool arguments.
-type RunEvent struct {
-	EventID string          `json:"event_id,omitempty"`
-	RunID   string          `json:"run_id"`
-	TurnID  string          `json:"turn_id"`
-	Seq     int64           `json:"seq"`
-	Type    RunEventType    `json:"type"`
-	At      string          `json:"at,omitempty"`
-	Payload json.RawMessage `json:"payload,omitempty"`
-}
+// RunEvent is one event of the Agent's M1 SSE stream. Its envelope shape,
+// JSON wire fields and Validate checks are owned by the shared contracts
+// package. Payload is the type-specific object; it is passed through, never
+// interpreted here, and it carries no credential or provider frame. A tool
+// settlement carries the recorded disposition, reason and output reference,
+// never the tool arguments.
+type RunEvent = contracts.EventEnvelope
 
 // TurnInfo is the durable conversation fact of one explicit turn: one
 // already-admitted input operation, its 1:1 run, and the assistant message when

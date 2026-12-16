@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
 // The M3 human review seam (#287) is the Client's half of the review-decision
@@ -43,16 +45,18 @@ import (
 // manifest, no evidence content), so it can never exceed that read bound; the
 // single by-candidate read returns the full record.
 
-// reviewEvidenceKinds is the closed vocabulary of the five mandatory evidence
-// classes in display order (grill decision D8). An accept requires at least one
-// reference in every class; the Agent refuses the record otherwise and the local
-// host mirrors the same order for its own gating and display.
-var reviewEvidenceKinds = []string{
-	"candidate_baseline_diff",
-	"precheck",
-	"verification",
-	"unknown_cleanup_cost",
-	"limits_uncovered",
+// reviewEvidenceKinds returns the closed vocabulary of the five mandatory
+// evidence classes in display order (grill decision D8), derived from the
+// shared contracts package. An accept requires at least one reference in every
+// class; the Agent refuses the record otherwise and the local host mirrors the
+// same order for its own gating and display.
+func reviewEvidenceKinds() []string {
+	kinds := contracts.EvidenceKinds()
+	names := make([]string, len(kinds))
+	for i, kind := range kinds {
+		names[i] = string(kind)
+	}
+	return names
 }
 
 // MaxReviewDecisionListLimit bounds one task decision page. It mirrors the
@@ -89,18 +93,19 @@ const (
 // ReviewEvidenceKinds returns a copy of the five mandatory evidence classes in
 // display order.
 func ReviewEvidenceKinds() []string {
-	return append([]string(nil), reviewEvidenceKinds...)
+	return reviewEvidenceKinds()
 }
 
 // IsReviewEvidenceKind reports whether kind is one of the five mandatory
 // evidence classes.
 func IsReviewEvidenceKind(kind string) bool {
-	for _, known := range reviewEvidenceKinds {
-		if kind == known {
-			return true
-		}
-	}
-	return false
+	return contracts.EvidenceKind(kind).Valid()
+}
+
+// reviewDecisionValid reports whether decision is one of the two shared
+// review-decision values.
+func reviewDecisionValid(decision string) bool {
+	return contracts.Decision(decision).Valid()
 }
 
 // ReviewEvidenceRef is one opaque reference to an evidence document the human
@@ -114,16 +119,10 @@ type ReviewEvidenceRef struct {
 }
 
 // ReviewCandidateKey is the content-addressed identity of the candidate a
-// decision is bound to. ManifestSHA256 covers the exact canonical candidate
-// manifest document.
-type ReviewCandidateKey struct {
-	TaskID         string `json:"task_id"`
-	BaselineCommit string `json:"baseline_commit"`
-	RepoRef        string `json:"repo_ref"`
-	WriteSetDigest string `json:"write_set_digest"`
-	DiffSHA256     string `json:"diff_sha256"`
-	ManifestSHA256 string `json:"manifest_sha256"`
-}
+// decision is bound to. Its field names, JSON tags and shape are owned by the
+// shared contracts package; the manifest digest grammar and validation remain
+// owned here and by the Agent.
+type ReviewCandidateKey = contracts.ReviewCandidateKey
 
 // ReviewRecord is the durable human review decision the Agent returns. The
 // candidate manifest is the canonical document the decision binds, byte for
@@ -289,7 +288,7 @@ func (c *HostClient) CreateReviewDecision(ctx context.Context, req ReviewCreateR
 	if !json.Valid(req.CandidateManifest) {
 		return ReviewWriteResult{}, fmt.Errorf("client sender: candidate manifest must be exactly one JSON value")
 	}
-	if req.Decision != "accept" && req.Decision != "reject" {
+	if !reviewDecisionValid(req.Decision) {
 		return ReviewWriteResult{}, fmt.Errorf("client sender: decision must be accept or reject")
 	}
 	evidence, err := normalizeReviewEvidence(req.Evidence, req.Decision)
@@ -352,7 +351,7 @@ func marshalReviewCreateBody(operationID string, manifest json.RawMessage, evide
 // re-validates the same rules, so this only prevents an unusable packet from
 // being sent.
 func normalizeReviewEvidence(refs []ReviewEvidenceRef, decision string) ([]ReviewEvidenceRef, error) {
-	if decision != "accept" && decision != "reject" {
+	if !reviewDecisionValid(decision) {
 		return nil, fmt.Errorf("client sender: decision must be accept or reject")
 	}
 	evidence := make([]ReviewEvidenceRef, 0, len(refs))
@@ -388,8 +387,8 @@ func normalizeReviewEvidence(refs []ReviewEvidenceRef, decision string) ([]Revie
 		classes[kind] = true
 		evidence = append(evidence, ReviewEvidenceRef{Kind: kind, Ref: reference, Content: ref.Content})
 	}
-	if decision == "accept" {
-		for _, kind := range reviewEvidenceKinds {
+	if decision == string(contracts.DecisionAccept) {
+		for _, kind := range reviewEvidenceKinds() {
 			if !classes[kind] {
 				return nil, fmt.Errorf("client sender: an accept requires evidence in class %q", kind)
 			}
@@ -534,7 +533,7 @@ func reviewRecordUsable(record *ReviewRecord) bool {
 		return false
 	}
 	return record.DecisionID != "" &&
-		(record.Decision == "accept" || record.Decision == "reject") &&
+		reviewDecisionValid(record.Decision) &&
 		record.Candidate.TaskID != "" &&
 		record.Candidate.ManifestSHA256 != ""
 }
@@ -546,7 +545,7 @@ func reviewSummaryUsable(row *ReviewDecisionSummary) bool {
 		return false
 	}
 	return row.DecisionID != "" &&
-		(row.Decision == "accept" || row.Decision == "reject") &&
+		reviewDecisionValid(row.Decision) &&
 		row.Candidate.TaskID != "" &&
 		row.Candidate.ManifestSHA256 != ""
 }

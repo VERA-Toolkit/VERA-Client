@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Wired the client's run state and event vocabulary to the shared
+  `github.com/VERA-Toolkit/VERA-Core/contracts` package, including the
+  `context.compacted` and `context.compaction_failed` events. Unknown
+  non-terminal event types now pass through without ending the stream, while
+  only known terminal events end it; envelope validation is stricter (required
+  `turn_id`, `event_id == run_id:seq`, RFC 3339 `at` when present and valid JSON
+  `payload`), and the existing seq gap, dedupe and truncation rules are kept.
+- Review evidence kinds and accept/reject validation now derive from the same
+  shared contracts package, and `ReviewCandidateKey` aliases its contract shape
+  without changing the review wire fields or local packet rules.
 - Added session rename from the page. The local host exposes same-origin
   `PATCH /api/sessions/{id}` and forwards only `title`/`expected_version` to the
   Agent's rename route with the pinned instance, passing the Agent's

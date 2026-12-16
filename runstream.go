@@ -42,9 +42,11 @@ const maxSSEDataBytes = 512 << 10
 const maxSSEDataLines = 8 << 10
 
 // ErrStreamProtocol means the Agent's event stream violated the M1 event
-// contract (unreadable frame, unknown type, wrong run, a missing or mismatched
-// event identity, a non-increasing frame, an over-long line or frame data
-// above its bound). A consumer must treat it as unknown, never as completed.
+// contract (unreadable frame, invalid envelope, wrong run, a missing or
+// mismatched event identity, a mismatched frame name or id, an over-long line
+// or frame data above its bound). An unknown non-terminal event type is not a
+// protocol error: it is passed through for forward compatibility. A consumer
+// must treat a protocol failure as unknown, never as completed.
 var ErrStreamProtocol = errors.New("client stream: protocol error")
 
 // StreamItemKind is one item read from an open run stream.
@@ -231,27 +233,11 @@ func (s *RunStream) Next() (StreamItem, error) {
 		if err := json.Unmarshal([]byte(frame.Data), &event); err != nil {
 			return StreamItem{}, fmt.Errorf("%w: event data is not a JSON object", ErrStreamProtocol)
 		}
-		if event.Seq <= 0 {
-			return StreamItem{}, fmt.Errorf("%w: event seq %d is not positive", ErrStreamProtocol, event.Seq)
-		}
-		if event.RunID == "" {
-			return StreamItem{}, fmt.Errorf("%w: event carries no run id, expected %q", ErrStreamProtocol, s.runID)
+		if err := event.Validate(); err != nil {
+			return StreamItem{}, fmt.Errorf("%w: event envelope invalid: %w", ErrStreamProtocol, err)
 		}
 		if event.RunID != s.runID {
 			return StreamItem{}, fmt.Errorf("%w: event names run %q, expected %q", ErrStreamProtocol, event.RunID, s.runID)
-		}
-		// The contract fixes event_id to run_id + ":" + seq. It is neither
-		// optional nor synthesized here: a missing or different identity is a
-		// protocol failure, so a consumer can trust it as a stable key.
-		wantEventID := s.runID + ":" + strconv.FormatInt(event.Seq, 10)
-		if event.EventID == "" {
-			return StreamItem{}, fmt.Errorf("%w: event carries no event id, expected %q", ErrStreamProtocol, wantEventID)
-		}
-		if event.EventID != wantEventID {
-			return StreamItem{}, fmt.Errorf("%w: event id %q does not match %q", ErrStreamProtocol, event.EventID, wantEventID)
-		}
-		if !event.Type.Valid() {
-			return StreamItem{}, fmt.Errorf("%w: unknown event type %q", ErrStreamProtocol, event.Type)
 		}
 		if frame.Event != "" && frame.Event != "message" && frame.Event != string(event.Type) {
 			return StreamItem{}, fmt.Errorf("%w: frame event name %q does not match the envelope type %q", ErrStreamProtocol, frame.Event, event.Type)
