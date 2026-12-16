@@ -61,8 +61,8 @@ func TestRunStreamIdentityIsEnforced(t *testing.T) {
 // TestRunStreamAcceptsMultiLineData keeps the normal path honest: a frame whose
 // JSON is split over several data lines is still one event.
 func TestRunStreamAcceptsMultiLineData(t *testing.T) {
-	lineOne := `data: {"event_id":"r1:1",`
-	lineTwo := `data: "run_id":"r1","seq":1,"type":"turn.started"}`
+	lineOne := `data: {"event_id":"r1:1","run_id":"r1","turn_id":"t1",`
+	lineTwo := `data: "seq":1,"type":"turn.started","at":"2026-01-01T00:00:00Z","payload":{}}`
 	host := newM1Host(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)

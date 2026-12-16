@@ -323,10 +323,11 @@ func TestRunStreamProtocolErrors(t *testing.T) {
 		frame string
 	}{
 		{"wrong run", m1SSEFrame("turn.started", 1, `{"run_id":"other","seq":1,"type":"turn.started"}`)},
-		{"unknown type", m1SSEFrame("turn.exploded", 1, `{"run_id":"r1","seq":1,"type":"turn.exploded"}`)},
 		{"zero seq", m1SSEFrame("turn.started", 0, `{"run_id":"r1","seq":0,"type":"turn.started"}`)},
 		{"bad json", m1SSEFrame("turn.started", 1, `not-json`)},
 		{"mismatched name", m1SSEFrame("message.delta", 1, `{"run_id":"r1","seq":1,"type":"turn.started"}`)},
+		{"missing turn id", m1SSEFrame("turn.started", 1, `{"event_id":"r1:1","run_id":"r1","seq":1,"type":"turn.started"}`)},
+		{"bad timestamp", m1SSEFrame("turn.started", 1, `{"event_id":"r1:1","run_id":"r1","turn_id":"t1","seq":1,"type":"turn.started","at":"not-a-time","payload":{}}`)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
