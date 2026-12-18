@@ -33,6 +33,12 @@ go run ./cmd/vera-client-host --agent http://127.0.0.1:<agent-port> --listen 127
 | 会话标题 | Agent 权威的可变标题；列表/当前标题旁内联改名，乐观更新、失败回滚、版本冲突提示刷新 |
 | 页面 | 单页 Web + 同源 JSON API；loopback Host、同源 Origin、启动时固定 Agent instance id |
 
+## Reasoning boundary (static)
+
+客户端公开面不提供 reasoning 字段或事件：`contracts.EventTypes()` 的闭集 13 个事件名不含 reasoning/thinking；`TurnInfo`、`TurnMessage`、`TurnRecord`、`RunReadResult` 等公共载荷/历史/结果类型不声明 reasoning/thinking 字段或 JSON tag；普通历史读回与拒绝/不确定响应中注入的未知 `reasoning_content`/`reasoning`/`thinking` 字段被忽略。`thinking_boundary_test.go` 同时静态扫描 Go 生产源码与 `web/` 下生产文本资源（排除测试、测试夹具和文档），断言扫描文件非空且命中为 0（当前 31 个文件）。
+
+这只是客户端静态边界证据：不改变 wire、不删除字段、不新增公共 reasoning 表面；`RunEvent.Payload` 仍按共享契约作为不透明 JSON 透传。真实 disabled/全链路扫描属于主仓验收证据，不在本仓静态测试范围内。
+
 ## Run against the Agent
 
 ```bash

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Added the Client static reasoning-boundary evidence
+  (`thinking_boundary_test.go`): the shared contracts event vocabulary is
+  pinned as a closed 13-event set with no reasoning/thinking event, exported
+  Client payload/history/result types declare no reasoning/thinking field or
+  JSON tag, injected unknown reasoning fields in ordinary history, read and
+  refusal answers are ignored, and a scan of production Go sources plus
+  production web resources reports zero reasoning/thinking tokens (31 files at
+  this snapshot; the test asserts the scan is non-empty and includes key
+  production files). Static boundary only: no wire change, no field removal
+  and no new public reasoning surface; `RunEvent.Payload` stays an opaque
+  passthrough.
 - Wired the client's run state and event vocabulary to the shared
   `github.com/VERA-Toolkit/VERA-Core/contracts` package, including the
   `context.compacted` and `context.compaction_failed` events. Unknown
