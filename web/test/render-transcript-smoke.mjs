@@ -144,8 +144,17 @@ export function runTranscriptRenderSmoke() {
     expect("assistant heading", byTag(assistant[0], "h2")[0]?.textContent === "Answer");
     expect("assistant bold", byTag(assistant[0], "strong")[0]?.textContent === "bold");
     expect("assistant link", byTag(assistant[0], "a")[0]?.getAttribute("href") === "https://example.com");
-    expect("turn meta names the input", byClass(turn, "meta")[0]?.textContent.includes("input input-1"));
-    expect("turn meta names the run", byClass(turn, "meta")[0]?.textContent.includes("run r-1"));
+    const meta = byClass(turn, "meta")[0];
+    const tech = byClass(turn, "tech-ids")[0];
+    expect("turn meta is human readable", meta?.textContent === "Turn · Completed");
+    expect(
+      "turn meta keeps raw ids off the main line",
+      !meta.textContent.includes("t-1") && !meta.textContent.includes("r-1") && !meta.textContent.includes("input-1"),
+    );
+    expect("turn ids sit in a closed details disclosure", tech?.tag === "details" && tech.open !== true && tech.children[0]?.tag === "summary");
+    expect("turn tech names the input", tech?.textContent.includes("input input-1"));
+    expect("turn tech names the run", tech?.textContent.includes("run r-1"));
+    expect("turn tech names the turn", tech?.textContent.includes("turn t-1"));
   });
 
   check("a reference input is shown without resolving it", () => {
@@ -183,7 +192,11 @@ export function runTranscriptRenderSmoke() {
     expect("refused state", refused.textContent.includes("User input unavailable: input read refused/denied/access_expired"));
     expect("refused has no bubble", byClass(refused, "user-body").length === 0);
     const notListed = api.renderTurn(turnDoc, "ok", false, null, "listed");
-    expect("not-listed state", notListed.textContent.includes("The Agent listed no input content for this turn (operation input-1)"));
+    expect("not-listed state", notListed.textContent.includes("The Agent listed no input content for this turn."));
+    const notListedState = byClass(notListed, "input-state")[0];
+    expect("not-listed main copy omits the operation id", notListedState && !notListedState.textContent.includes("input-1"));
+    const notListedTech = byClass(notListed, "tech-ids")[0];
+    expect("not-listed operation id is collapsed", notListedTech?.tag === "details" && notListedTech.textContent.includes("input input-1"));
     const notRead = api.renderTurn(turnDoc, "ok", false, undefined, undefined);
     expect("not-read state", notRead.textContent.includes("User input unavailable: input read not-read"));
   });
