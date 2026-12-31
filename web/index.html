@@ -7,6 +7,7 @@
 <style>
 :root {
   color-scheme: dark;
+  /* Base palette (legacy names stay as aliases of the M3 roles below). */
   --bg: #0c0f14;
   --bg-elev: #121720;
   --panel: #161c26;
@@ -15,7 +16,7 @@
   --ink: #e7ecf3;
   --ink-2: #b8c2d0;
   --muted: #8995a6;
-  --faint: #647084;
+  --faint: #8b96a8;
   --line: #263140;
   --line-2: #334155;
   --accent: #7aa2ff;
@@ -24,31 +25,86 @@
   --good: #5ee0a0;
   --warn: #ffcc66;
   --danger: #ff8a8a;
-  --radius: 12px;
+  /* Material 3 color roles (dark scheme). */
+  --md-primary: var(--accent);
+  --md-on-primary: var(--accent-ink);
+  --md-primary-container: #1c2c52;
+  --md-on-primary-container: #dbe5ff;
+  --md-secondary: #b8c2d0;
+  --md-secondary-container: var(--panel-2);
+  --md-on-secondary-container: var(--ink);
+  --md-tertiary: var(--good);
+  --md-error: var(--danger);
+  --md-on-error: #2a0b0b;
+  --md-surface: var(--bg);
+  --md-on-surface: var(--ink);
+  --md-on-surface-variant: var(--muted);
+  --md-surface-container-lowest: var(--bg);
+  --md-surface-container-low: var(--bg-elev);
+  --md-surface-container: var(--panel);
+  --md-surface-container-high: var(--panel-2);
+  --md-surface-container-highest: var(--panel-3);
+  --md-surface-tint: var(--accent);
+  --md-outline: var(--line-2);
+  --md-outline-variant: var(--line);
+  --md-inverse-surface: var(--ink);
+  --md-inverse-on-surface: var(--bg);
+  /* Material 3 state-layer opacities. */
+  --md-state-hover: 0.08;
+  --md-state-focus: 0.10;
+  --md-state-pressed: 0.10;
+  --md-state-dragged: 0.16;
+  /* Shape scale. */
+  --radius-xs: 4px;
   --radius-sm: 8px;
-  --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  --radius: 12px;
+  --radius-full: 999px;
+  /* Spacing scale (4px base). */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  /* Typography scale. */
   --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Noto Sans SC", sans-serif;
   --mono: ui-monospace, "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
+  --type-title: 700 16px/1.3 var(--font);
+  --type-body: 400 14px/1.5 var(--font);
+  --type-label: 600 12px/1.35 var(--font);
+  --type-label-sm: 600 11px/1.35 var(--font);
+  --type-mono: 400 11px/1.45 var(--mono);
+  /* Motion tokens: M3 easing and durations; legacy names stay aliases. */
   --motion-fast: 140ms;
   --motion-base: 200ms;
   --motion-expand: 240ms;
+  --motion-short: 150ms;
+  --motion-medium: 250ms;
+  --motion-long: 400ms;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-emphasized-decelerate: cubic-bezier(0.05, 0.7, 0.1, 1);
+  /* Tonal elevation shadows (formerly the unused --shadow token). */
+  --elevation-1: 0 2px 8px rgba(0, 0, 0, 0.28);
+  --elevation-2: 0 10px 30px rgba(0, 0, 0, 0.35);
+  /* Focus ring. */
+  --focus-ring: 2px solid var(--accent);
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; }
 body {
   margin: 0;
   background:
-    radial-gradient(1200px 600px at 20% -10%, rgba(79, 125, 240, 0.12), transparent 60%),
-    var(--bg);
-  color: var(--ink);
-  font: 14px/1.5 var(--font);
+    radial-gradient(1200px 600px at 20% -10%, color-mix(in srgb, var(--md-surface-tint) 12%, transparent), transparent 60%),
+    var(--md-surface);
+  color: var(--md-on-surface);
+  font: var(--type-body);
 }
 button, input, textarea { font: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: not-allowed; opacity: 0.45; }
 [hidden] { display: none !important; }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+:focus-visible { outline: var(--focus-ring); outline-offset: 2px; }
 .sr-only {
   position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
   overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
@@ -99,14 +155,29 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 
 /* ---- common ---- */
 .btn {
+  position: relative;
+  isolation: isolate;
   border: 1px solid var(--line-2);
   border-radius: 9px;
   background: var(--panel-2);
   color: var(--ink);
   padding: 8px 12px;
   line-height: 1.2;
-  transition: border-color .12s ease, background .12s ease, transform .06s ease;
+  transition: transform .06s ease;
 }
+/* M3 state layer: a translucent overlay under the label, animated with opacity only. */
+.btn::before {
+  content: "";
+  position: absolute; inset: 0; z-index: -1;
+  border-radius: inherit;
+  background: var(--md-on-surface);
+  opacity: 0; pointer-events: none;
+  transition: opacity var(--motion-fast) var(--ease-standard);
+}
+.btn:hover::before { opacity: var(--md-state-hover); }
+.btn:focus-visible::before { opacity: var(--md-state-focus); }
+.btn:active::before { opacity: var(--md-state-pressed); }
+.btn.primary::before { background: var(--md-on-primary); }
 .btn:hover { border-color: var(--accent); background: var(--panel-3); }
 .btn:active { transform: translateY(1px); }
 .btn.primary { background: linear-gradient(180deg, var(--accent), var(--accent-strong)); border-color: transparent; color: var(--accent-ink); font-weight: 700; }
@@ -114,8 +185,9 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 .btn.secondary { background: transparent; color: var(--ink-2); }
 .btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
 .btn.ghost:hover { color: var(--ink); background: var(--panel-2); border-color: var(--line); }
-.btn.small { padding: 5px 9px; font-size: 12px; }
+.btn.small { padding: 5px 9px; font: var(--type-label); }
 .btn.wide { width: 100%; }
+.nav-toggle { display: none; }
 .icon-btn { width: 30px; height: 30px; padding: 0; display: grid; place-items: center; }
 
 .status { color: var(--ink-2); }
@@ -140,8 +212,8 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
   overflow: hidden;
 }
 .sidebar-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.sidebar h2 { margin: 0; font-size: 12px; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); }
-.sidebar h3 { margin: 0 0 4px; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .08em; }
+.sidebar h2 { margin: 0; font: var(--type-label); letter-spacing: .1em; text-transform: uppercase; color: var(--muted); }
+.sidebar h3 { margin: 0 0 4px; font: var(--type-label); color: var(--muted); text-transform: uppercase; letter-spacing: .08em; }
 .session-list {
   list-style: none; margin: 0; padding: 2px; display: flex; flex-direction: column; gap: 4px;
   overflow: auto; min-height: 0; flex: 1 1 auto;
@@ -202,9 +274,9 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 }
 .workspace-head {
   display: flex; align-items: flex-end; justify-content: space-between; gap: 16px;
-  padding: 16px 24px 12px; border-bottom: 1px solid var(--line);
+  padding: var(--space-4) var(--space-6) var(--space-3); border-bottom: 1px solid var(--line);
 }
-.workspace-head h2 { margin: 2px 0 0; font-size: 17px; font-weight: 650; }
+.workspace-head h2 { margin: 2px 0 0; font: var(--type-title); }
 .workspace-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .rename-form { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
 .rename-form input[type="text"] { width: 340px; max-width: 100%; min-height: 34px; padding: 6px 10px; }
@@ -212,7 +284,7 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 .workspace-meta { text-align: right; max-width: 52%; }
 .workspace-meta .status { font-size: 12px; color: var(--muted); }
 .transcript-wrap { flex: 1 1 auto; min-height: 0; overflow: auto; scroll-behavior: smooth; }
-.transcript { max-width: 820px; margin: 0 auto; padding: 26px 24px 20px; display: flex; flex-direction: column; gap: 18px; }
+.transcript { max-width: 820px; margin: 0 auto; padding: 26px var(--space-6) var(--space-5); display: flex; flex-direction: column; gap: 18px; }
 .transcript > .state { color: var(--faint); font-size: 13px; text-align: center; padding: 60px 0; }
 .turn { border: 1px solid var(--line); border-radius: var(--radius); background: rgba(22, 28, 38, .55); padding: 13px 15px; }
 .turn .meta { font: 10.5px/1.4 var(--mono); color: var(--faint); margin-bottom: 8px; word-break: break-word; }
@@ -227,7 +299,7 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 }
 .turn .avatar.user { background: var(--panel-3); color: var(--ink-2); border: 1px solid var(--line-2); }
 .turn .avatar.vera { background: linear-gradient(145deg, var(--accent), var(--accent-strong)); color: var(--accent-ink); }
-.turn .who { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; margin: 0 0 5px; font: 11px/1.4 var(--mono); color: var(--muted); }
+.turn .who { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; margin: 0 0 5px; font: var(--type-mono); color: var(--muted); }
 .turn .who .role { color: var(--ink-2); font-weight: 700; letter-spacing: .02em; }
 .turn .user-body {
   color: var(--ink); font-size: 13.5px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere;
@@ -302,7 +374,7 @@ textarea:focus, input[type="text"]:focus { border-color: var(--accent); outline:
   min-height: 0; overflow: auto; padding: 14px 14px 22px;
   flex-direction: column; gap: 12px;
 }
-.rail .panel { border: 1px solid var(--line); border-radius: var(--radius); background: rgba(22,28,38,.55); }
+.rail .panel { border: 1px solid var(--line); border-radius: var(--radius); background: color-mix(in srgb, var(--md-surface-container) 70%, transparent); box-shadow: var(--elevation-1); }
 .rail .panel > summary { font-weight: 650; }
 .rail-note { color: var(--muted); font-size: 11.5px; line-height: 1.5; padding: 0 4px; }
 .rail-note summary { color: var(--ink-2); cursor: pointer; }
@@ -411,21 +483,91 @@ legend { padding: 0 4px; color: var(--ink-2); font-size: 12px; font-weight: 600;
   .app.review-open { grid-template-columns: 252px minmax(0, 1fr) 330px; }
   .topbar-actions .status { max-width: 320px; }
 }
+/* ---- technical identifiers: collapsed progressive disclosure ---- */
+.tech-ids { margin-top: 6px; font-size: 11px; color: var(--faint); }
+.tech-ids > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font: var(--type-mono);
+  font-size: 10.5px;
+  letter-spacing: .02em;
+}
+.tech-ids[open] > summary { color: var(--ink-2); }
+.tech-ids .tech-id {
+  margin: var(--space-1) 0 0;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--radius-sm);
+  background: var(--md-surface-container-low);
+  color: var(--faint);
+  font: 10.5px/1.45 var(--mono);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.topbar-tech { margin: 0; }
+.topbar-tech > summary { list-style: none; padding: 2px 6px; border: 1px solid var(--line); border-radius: var(--radius-full); }
+.topbar-tech > summary::-webkit-details-marker { display: none; }
+.topbar-tech .tech-id {
+  position: absolute; right: 18px; top: 46px; z-index: 30;
+  margin: 0; white-space: nowrap;
+  background: var(--md-surface-container-high);
+  box-shadow: var(--elevation-1);
+}
+.session-list li > .tech-ids { grid-column: 1 / -1; margin-top: -2px; }
+.session-list li > .tech-ids > summary { padding: 0 4px; }
+.workspace-meta .tech-ids { margin-top: 2px; text-align: left; }
+.rail-body > .tech-ids, .sidebar-section > .tech-ids { margin-top: 2px; }
+.locked-field { background: var(--md-surface-container-low); color: var(--ink-2); cursor: default; }
+.locked-field:focus { border-color: var(--line-2); box-shadow: none; }
+.lock-note { display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; color: var(--faint); }
+
+/* ---- responsive ---- */
+@media (max-width: 1240px) {
+  .app { grid-template-columns: 252px minmax(0, 1fr); }
+  .app.review-open { grid-template-columns: 252px minmax(0, 1fr) 330px; }
+  .topbar-actions .status { max-width: 320px; }
+}
 @media (max-width: 1020px) {
   .app, .app.review-open { grid-template-columns: 240px minmax(0, 1fr); }
-  .rail, .app.review-open .rail { display: none; }
-  #toggle-review { display: none; }
+  #toggle-review { display: inline-flex; }
+  .rail { display: none; }
+  .app.review-open .rail {
+    display: flex;
+    position: fixed;
+    top: 58px; right: 0; bottom: 0;
+    width: min(380px, 92vw);
+    z-index: 20;
+    background: var(--md-surface-container);
+    box-shadow: var(--elevation-2);
+  }
   .workspace-head { padding-inline: 16px; }
   .transcript { padding-inline: 16px; }
   .composer { padding-inline: 16px; }
 }
 @media (max-width: 720px) {
   .app, .app.review-open { grid-template-columns: 1fr; grid-template-rows: 58px minmax(0,1fr); }
-  .rail, .app.review-open .rail { display: none; }
+  .rail { display: none; }
+  .app.review-open .rail { display: flex; }
   .sidebar { display: none; }
+  .app.sidebar-open .sidebar {
+    display: flex;
+    position: fixed;
+    top: 58px; left: 0; bottom: 0;
+    width: min(292px, 88vw);
+    z-index: 20;
+    background: var(--md-surface-container);
+    box-shadow: var(--elevation-2);
+  }
+  .nav-toggle { display: inline-flex; }
+  .topbar { gap: var(--space-2); padding: 0 var(--space-3); }
+  .brand { min-width: 0; }
   .topbar .brand-sub, .dev-badge { display: none; }
-  .topbar-actions .status { display: none; }
+  .topbar-actions { gap: 6px; }
+  .topbar-actions .status, #health-check, .topbar-tech { display: none; }
   .workspace { grid-column: 1; }
+  .workspace-head { flex-direction: column; align-items: flex-start; gap: 6px; }
+  .workspace-meta { max-width: 100%; text-align: left; }
+  .run-bar, .composer { padding-inline: 12px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
@@ -436,6 +578,7 @@ legend { padding: 0 4px; color: var(--ink-2); font-size: 12px; font-weight: 600;
 <body>
 <div class="app">
   <header class="topbar">
+    <button id="toggle-sidebar" class="btn ghost small nav-toggle" type="button" aria-controls="sidebar" aria-expanded="false" title="Show or hide the session sidebar">Sessions</button>
     <div class="brand">
       <span class="brand-mark" aria-hidden="true">V</span>
       <div><span class="brand-name">VERA</span><span class="brand-sub">local client</span></div>
@@ -443,24 +586,36 @@ legend { padding: 0 4px; color: var(--ink-2); font-size: 12px; font-weight: 600;
     <span class="dev-badge" title="Loopback-only, same-origin-checked, no authentication, no isolation, no TLS. This page is not a security boundary.">LOCAL DEVELOPMENT ONLY</span>
     <div class="topbar-actions">
       <span id="health-state" class="status" role="status" aria-live="polite">Health not checked yet.</span>
+      <details id="health-tech-wrap" class="tech-ids topbar-tech" hidden>
+        <summary>Technical identifiers</summary>
+        <p id="health-tech" class="tech-id"></p>
+      </details>
       <button id="health-check" class="btn ghost small" type="button">Check health</button>
-      <button id="toggle-review" class="btn ghost small" type="button" title="Open the M3 task surface and the human-review drawer">Review / M3</button>
+      <button id="toggle-review" class="btn ghost small" type="button" aria-controls="rail" aria-expanded="false" title="Open the M3 task surface and the human-review drawer">Review / M3</button>
     </div>
   </header>
 
-  <aside class="sidebar" aria-label="Sessions and local state">
+  <aside id="sidebar" class="sidebar" aria-label="Sessions and local state">
     <div class="sidebar-head">
       <h2>Sessions</h2>
       <button id="refresh" class="btn ghost small" type="button" title="Refresh the session list">Refresh</button>
     </div>
     <button id="create" class="btn primary wide" type="button">+ New session</button>
     <p id="create-state" class="status small" role="status" aria-live="polite">No draft created from this page yet.</p>
+    <details id="create-tech-wrap" class="tech-ids" hidden>
+      <summary>Technical identifiers</summary>
+      <p id="create-tech" class="tech-id"></p>
+    </details>
     <p id="list-state" class="status small" role="status" aria-live="polite"></p>
     <ul id="sessions" class="session-list" aria-label="Sessions and locally known input operations"></ul>
 
     <section class="sidebar-section" aria-labelledby="this-session-heading">
       <h3 id="this-session-heading">This session</h3>
       <p id="selected-state" class="state" role="status" aria-live="polite">No session selected.</p>
+      <details id="selected-tech-wrap" class="tech-ids" hidden>
+        <summary>Technical identifiers</summary>
+        <p id="selected-tech" class="tech-id"></p>
+      </details>
       <h4>Known input operations</h4>
       <ul id="inputs" aria-label="Known input operations for the selected session"></ul>
     </section>
@@ -492,6 +647,10 @@ legend { padding: 0 4px; color: var(--ink-2); font-size: 12px; font-weight: 600;
       </div>
       <div class="workspace-meta">
         <span id="conversation-state" class="status" role="status" aria-live="polite">No session selected.</span>
+        <details id="status-tech-wrap" class="tech-ids" hidden>
+          <summary>Technical identifiers</summary>
+          <p id="status-tech" class="tech-id"></p>
+        </details>
       </div>
     </div>
 
@@ -506,6 +665,10 @@ legend { padding: 0 4px; color: var(--ink-2); font-size: 12px; font-weight: 600;
 
     <div class="composer">
       <p id="turn-state" class="status small" role="status" aria-live="polite"></p>
+      <details id="turn-tech-wrap" class="tech-ids" hidden>
+        <summary>Technical identifiers</summary>
+        <p id="turn-tech" class="tech-id"></p>
+      </details>
       <form id="send-form" aria-labelledby="send-form-label">
         <label id="send-form-label" for="text" class="sr-only">Input text</label>
         <textarea id="text" name="text" rows="3" required maxlength="4000" aria-describedby="text-hint" placeholder="Message VERA — stored locally, sent at most once…"></textarea>
@@ -518,10 +681,14 @@ legend { padding: 0 4px; color: var(--ink-2); font-size: 12px; font-weight: 600;
         <p id="send-state" class="status small" role="status" aria-live="polite"></p>
         <button id="retry-turn" class="btn secondary small" type="button" hidden>Retry turn start</button>
       </div>
+      <details id="send-tech-wrap" class="tech-ids" hidden>
+        <summary>Technical identifiers</summary>
+        <p id="send-tech" class="tech-id"></p>
+      </details>
     </div>
   </main>
 
-  <aside class="rail" aria-label="Human review and local development notes">
+  <aside id="rail" class="rail" aria-label="Human review and local development notes">
     <details class="panel m3-panel" id="m3-panel" open>
       <summary><span>M3 controlled change</span> <span class="tag">task</span></summary>
       <div class="rail-body">
@@ -563,45 +730,49 @@ legend { padding: 0 4px; color: var(--ink-2); font-size: 12px; font-weight: 600;
       <summary><span id="review-heading">Human review</span> <span class="tag">M3</span></summary>
       <div class="rail-body">
         <p id="review-state" class="status small" role="status" aria-live="polite">No review packet loaded.</p>
+        <details id="review-tech-wrap" class="tech-ids" hidden>
+          <summary>Technical identifiers</summary>
+          <p id="review-tech" class="tech-id"></p>
+        </details>
         <p id="review-summary" class="status small" role="status" aria-live="polite">No candidate manifest parsed yet.</p>
         <p id="review-missing" class="status small" role="status" aria-live="polite"></p>
 
-        <label for="review-manifest">Candidate manifest</label>
-        <textarea id="review-manifest" rows="6" spellcheck="false" aria-describedby="review-manifest-hint" placeholder='{"task_id": "…", "schema_version": …}'></textarea>
-        <p id="review-manifest-hint" class="hint">Paste the manifest JSON. It is forwarded verbatim without re-encoding it; the Agent canonicalises and binds its own hash. This page only parses a copy for display.</p>
+        <label for="review-manifest">Candidate manifest <span class="lock-note">read-only</span></label>
+        <textarea id="review-manifest" class="locked-field" rows="6" spellcheck="false" readonly aria-readonly="true" aria-describedby="review-manifest-hint" placeholder='Filled by the Agent when a candidate is bound'></textarea>
+        <p id="review-manifest-hint" class="hint">Read-only: filled by “Bind candidate to review” from the Agent's canonical candidate document. The page never edits it; it is forwarded verbatim without re-encoding it, and the Agent canonicalises and binds its own hash.</p>
 
-        <label for="review-manifest-sha">Manifest SHA-256 <span class="pill">optional</span></label>
-        <input id="review-manifest-sha" type="text" autocomplete="off" spellcheck="false" aria-describedby="review-manifest-sha-hint" placeholder="used only to read a decision back by candidate">
-        <p id="review-manifest-sha-hint" class="hint">Filled automatically by the Agent's canonical hash after recording. A changed candidate reads as gap or stale, never as the old acceptance.</p>
+        <label for="review-manifest-sha">Manifest SHA-256 <span class="pill">optional</span> <span class="lock-note">read-only</span></label>
+        <input id="review-manifest-sha" class="locked-field" type="text" readonly aria-readonly="true" autocomplete="off" spellcheck="false" aria-describedby="review-manifest-sha-hint" placeholder="filled from the Agent's canonical candidate key">
+        <p id="review-manifest-sha-hint" class="hint">Read-only: filled automatically from the Agent's canonical key after binding or recording. A changed candidate reads as gap or stale, never as the old acceptance.</p>
 
         <details class="disclosure">
           <summary>Evidence — five mandatory classes (reference + content)</summary>
-          <p class="hint">Each class needs at least one opaque reference (one per line) and the content you reviewed. Bounds: 64 KiB per class, 256 KiB total. The page never fetches or invents evidence.</p>
+          <p class="hint">Each class needs an Agent-provided reference and the content you reviewed. The reference fields are read-only and filled by “Bind candidate to review”; only the content under each reference is editable by the reviewer. Bounds: 64 KiB per class, 256 KiB total. The page never fetches or invents evidence.</p>
           <fieldset>
             <legend>Reference + content per class</legend>
             <div class="review-class">
               <label for="review-evidence-candidate_baseline_diff">Candidate / baseline / diff</label>
-              <textarea id="review-evidence-candidate_baseline_diff" data-evidence-kind="candidate_baseline_diff" rows="2" placeholder="one opaque reference per line"></textarea>
+              <textarea id="review-evidence-candidate_baseline_diff" class="locked-field" data-evidence-kind="candidate_baseline_diff" rows="2" readonly aria-readonly="true" placeholder="Agent-provided reference (read-only)"></textarea>
               <textarea id="review-evidence-content-candidate_baseline_diff" class="review-content" data-evidence-kind="candidate_baseline_diff" rows="4" placeholder="evidence content for this class (shown to the reviewer and stored with the decision)"></textarea>
             </div>
             <div class="review-class">
               <label for="review-evidence-precheck">Precheck (mechanical + semantic)</label>
-              <textarea id="review-evidence-precheck" data-evidence-kind="precheck" rows="2" placeholder="one opaque reference per line"></textarea>
+              <textarea id="review-evidence-precheck" class="locked-field" data-evidence-kind="precheck" rows="2" readonly aria-readonly="true" placeholder="Agent-provided reference (read-only)"></textarea>
               <textarea id="review-evidence-content-precheck" class="review-content" data-evidence-kind="precheck" rows="4" placeholder="evidence content for this class (shown to the reviewer and stored with the decision)"></textarea>
             </div>
             <div class="review-class">
               <label for="review-evidence-verification">Step-by-step verification</label>
-              <textarea id="review-evidence-verification" data-evidence-kind="verification" rows="2" placeholder="one opaque reference per line"></textarea>
+              <textarea id="review-evidence-verification" class="locked-field" data-evidence-kind="verification" rows="2" readonly aria-readonly="true" placeholder="Agent-provided reference (read-only)"></textarea>
               <textarea id="review-evidence-content-verification" class="review-content" data-evidence-kind="verification" rows="4" placeholder="evidence content for this class (shown to the reviewer and stored with the decision)"></textarea>
             </div>
             <div class="review-class">
               <label for="review-evidence-unknown_cleanup_cost">Unknown / cleanup / cost</label>
-              <textarea id="review-evidence-unknown_cleanup_cost" data-evidence-kind="unknown_cleanup_cost" rows="2" placeholder="one opaque reference per line"></textarea>
+              <textarea id="review-evidence-unknown_cleanup_cost" class="locked-field" data-evidence-kind="unknown_cleanup_cost" rows="2" readonly aria-readonly="true" placeholder="Agent-provided reference (read-only)"></textarea>
               <textarea id="review-evidence-content-unknown_cleanup_cost" class="review-content" data-evidence-kind="unknown_cleanup_cost" rows="4" placeholder="evidence content for this class (shown to the reviewer and stored with the decision)"></textarea>
             </div>
             <div class="review-class">
               <label for="review-evidence-limits_uncovered">Limits / uncovered</label>
-              <textarea id="review-evidence-limits_uncovered" data-evidence-kind="limits_uncovered" rows="2" placeholder="one opaque reference per line"></textarea>
+              <textarea id="review-evidence-limits_uncovered" class="locked-field" data-evidence-kind="limits_uncovered" rows="2" readonly aria-readonly="true" placeholder="Agent-provided reference (read-only)"></textarea>
               <textarea id="review-evidence-content-limits_uncovered" class="review-content" data-evidence-kind="limits_uncovered" rows="4" placeholder="evidence content for this class (shown to the reviewer and stored with the decision)"></textarea>
             </div>
           </fieldset>
@@ -793,6 +964,15 @@ function addLine(list, text) {
   const item = document.createElement("li");
   item.textContent = text;
   list.append(item);
+}
+// showTech fills a collapsed "Technical identifiers" disclosure next to a
+// human-readable status line, so internal ids stay available but off the main
+// reading path. An empty text hides the disclosure again.
+function showTech(wrapId, techId, text) {
+  const wrap = byId(wrapId);
+  const tech = byId(techId);
+  if (tech) tech.textContent = text || "";
+  if (wrap) wrap.hidden = !text;
 }
 function refusalText(refusal) {
   if (!refusal) return "refused";
@@ -990,10 +1170,12 @@ function createSessionRenameEditor(deps) {
 // SESSION RENAME END
 function renderHealth(body) {
   if (body.status === "ok" && body.agent) {
-    byId("health-state").textContent = "ok · agent " + body.agent.instance_id + " · schema " + body.agent.schema_version + " · model calls " + body.agent.model_calls + " · tool calls " + body.agent.tool_calls;
+    byId("health-state").textContent = "Healthy · model calls " + body.agent.model_calls + " · tool calls " + body.agent.tool_calls;
+    showTech("health-tech-wrap", "health-tech", "agent " + body.agent.instance_id + " · schema " + body.agent.schema_version);
     return;
   }
-  byId("health-state").textContent = "degraded · " + (body.agent_error || "Agent unavailable");
+  showTech("health-tech-wrap", "health-tech", "");
+  byId("health-state").textContent = "Degraded · " + (body.agent_error || "Agent unavailable");
 }
 async function loadHealth() {
   try {
@@ -1011,7 +1193,12 @@ function renderInputs(local) {
     return;
   }
   for (const input of local.inputs) {
-    addLine(list, input.state + " · " + input.operation_id);
+    const item = document.createElement("li");
+    const label = document.createElement("span");
+    label.textContent = humanizeState(input.state);
+    item.append(label);
+    item.append(techDetails("Technical identifier", ["input " + input.operation_id + " · " + (input.state || "unknown")]));
+    list.append(item);
   }
 }
 async function loadSession(id) {
@@ -1019,6 +1206,7 @@ async function loadSession(id) {
     titleState.current = null;
     renameEditor.setTarget("");
     byId("selected-state").textContent = "No session selected.";
+    showTech("selected-tech-wrap", "selected-tech", "");
     renderCurrentTitle();
     renderInputs(null);
     return;
@@ -1037,7 +1225,8 @@ async function loadSession(id) {
       titleState.current = null;
       renameEditor.setTarget("");
       const refused = session.last_refusal ? " Last attempt was refused: " + session.last_refusal + "." : "";
-      byId("selected-state").textContent = "Draft " + session.title + " (" + session.session_id + ", created " + session.created_at + ") — send the first input to start this session." + refused;
+      byId("selected-state").textContent = "Draft " + session.title + " — send the first input to start this session." + refused;
+      showTech("selected-tech-wrap", "selected-tech", "session " + session.session_id + " · created " + session.created_at);
       byId("conversation-heading").textContent = session.title || "Current session";
       renderInputs(body.local);
       await refreshSessionReads(selected);
@@ -1050,19 +1239,22 @@ async function loadSession(id) {
   } else if (body.outcome === "gap") {
     titleState.current = null;
     renameEditor.setTarget("");
-    byId("selected-state").textContent = "Session " + id + " is not available: gap/" + (body.gap ? body.gap.reason : "unknown");
+    byId("selected-state").textContent = "This session is not available right now.";
+    showTech("selected-tech-wrap", "selected-tech", "session " + id + " · gap/" + (body.gap ? body.gap.reason : "unknown"));
     renderCurrentTitle();
     renderInputs(body.local);
   } else if (body.outcome === "refused") {
     titleState.current = null;
     renameEditor.setTarget("");
-    byId("selected-state").textContent = "Session " + id + " refused: " + refusalText(body.refusal);
+    byId("selected-state").textContent = "This session could not be opened because access was refused.";
+    showTech("selected-tech-wrap", "selected-tech", "session " + id + " · " + refusalText(body.refusal));
     renderCurrentTitle();
     renderInputs(null);
   } else {
     titleState.current = null;
     renameEditor.setTarget("");
-    byId("selected-state").textContent = "Session " + id + ": " + (body.outcome || "unknown outcome") + (body.detail ? " — " + body.detail : "");
+    byId("selected-state").textContent = "This session could not be opened (" + (body.outcome || "unknown outcome") + ")" + (body.detail ? ": " + body.detail : "") + ".";
+    showTech("selected-tech-wrap", "selected-tech", "session " + id + " · " + (body.outcome || "unknown outcome"));
     renderCurrentTitle();
     renderInputs(body.local);
   }
@@ -1146,10 +1338,11 @@ function commitSessionTitle(sessionID, title) {
 function renderCurrentTitle() {
   const heading = byId("conversation-heading");
   const current = titleState.current;
-  if (!current) { heading.textContent = "Current session"; return; }
+  if (!current) { heading.textContent = "Current session"; showTech("selected-tech-wrap", "selected-tech", ""); return; }
   const title = titleOfSession(current);
   heading.textContent = title;
-  byId("selected-state").textContent = "Selected " + title + " (" + current.session_id + ", created " + current.created_at + ")";
+  byId("selected-state").textContent = "Selected " + title;
+  showTech("selected-tech-wrap", "selected-tech", "session " + current.session_id + " · created " + current.created_at);
 }
 // requestSessionRename sends one title update through the same-origin host and
 // normalizes its answer. save() has already trimmed the value, so the body
@@ -1200,8 +1393,9 @@ function renderSessionList() {
     const local = session.local && Array.isArray(session.local.inputs) ? session.local.inputs.length + " known input(s)" : "not tracked locally";
     const title = titleOfSession(session);
     button.textContent = isDraft
-      ? "New session draft · " + title + " · " + session.session_id
-      : title + " · " + session.session_id + " · " + local;
+      ? "New session draft · " + title
+      : title + " · " + local;
+    button.title = session.session_id;
     if (session.session_id === selected) button.setAttribute("aria-current", "true");
     button.addEventListener("click", () => selectSession(session.session_id));
     item.append(button);
@@ -1216,6 +1410,7 @@ async function renameEntry(sessionID) {
   renameEditor.begin(sessionID);
 }
 async function selectSession(id) {
+  setSidebarOpen(false);
   selected = id;
   localStorage.setItem(KEYS.selected, id);
   // Close an open editor as soon as the selection changes. The session read is
@@ -1231,40 +1426,49 @@ async function createSession() {
     operationID = newOperationId();
     localStorage.setItem(KEYS.pendingCreate, operationID);
   }
-  byId("create-state").textContent = "Creating with operation " + operationID + "…";
+  byId("create-state").textContent = "Creating a new session draft…";
+  showTech("create-tech-wrap", "create-tech", "draft operation " + operationID);
   try {
     const { body } = await api("/api/sessions", { method: "POST", body: JSON.stringify({ operation_id: operationID }) });
     if (body.outcome === "created" || body.outcome === "replayed") {
       localStorage.removeItem(KEYS.pendingCreate);
       const draft = body.draft || null;
-      const name = draft ? (draft.title || "an untitled draft") + " (" + draft.draft_id + ")" : "a draft";
-      byId("create-state").textContent = name + (body.outcome === "replayed" ? " already existed" : " was created") + " locally for operation " + operationID + ". The Agent has not been contacted; send the first input to start the session.";
+      const name = draft ? (draft.title || "an untitled draft") : "an unsubmitted draft";
+      byId("create-state").textContent = name + (body.outcome === "replayed" ? " already existed" : " was created") + " locally. The Agent has not been contacted; send the first input to start the session.";
+      showTech("create-tech-wrap", "create-tech", "draft operation " + operationID + (draft ? " · draft " + draft.draft_id : ""));
       await loadList();
       if (draft) await selectSession(draft.draft_id);
     } else if (body.outcome === "refused") {
       localStorage.removeItem(KEYS.pendingCreate);
-      byId("create-state").textContent = "Draft refused (" + refusalText(body.refusal) + "). Operation " + operationID + " is final.";
+      byId("create-state").textContent = "Draft refused (" + refusalText(body.refusal) + "). The request is final.";
+      showTech("create-tech-wrap", "create-tech", "draft operation " + operationID);
     } else if (body.outcome === "not-sent") {
-      byId("create-state").textContent = "Nothing was stored: " + (body.reason || "the local draft could not be stored") + ". Operation " + operationID + " is kept; pressing the button retries it.";
+      byId("create-state").textContent = "Nothing was stored: " + (body.reason || "the local draft could not be stored") + ". Press New session to try the same request again.";
+      showTech("create-tech-wrap", "create-tech", "draft operation " + operationID);
     } else if (body.outcome === "unknown") {
-      byId("create-state").textContent = "Outcome unknown for operation " + operationID + " (" + (body.stage || "commit") + "). Press the button again to reconcile the same identity.";
+      byId("create-state").textContent = "Draft creation outcome unknown. Press New session again to reconcile the same request.";
+      showTech("create-tech-wrap", "create-tech", "draft operation " + operationID + " · stage " + (body.stage || "commit"));
     } else {
-      byId("create-state").textContent = "Draft creation returned " + (body.outcome || "an unreadable answer") + ". Operation " + operationID + " is kept.";
+      byId("create-state").textContent = "Draft creation returned " + (body.outcome || "an unreadable answer") + ".";
+      showTech("create-tech-wrap", "create-tech", "draft operation " + operationID);
     }
   } catch (error) {
-    byId("create-state").textContent = "Request failed before a state was read: " + error.message + ". Operation " + operationID + " is kept and reused on the next attempt.";
+    byId("create-state").textContent = "Request failed before a state was read: " + error.message + ". The request is kept and reused on the next attempt.";
   }
 }
 function describeInput(body) {
+  const receipt = body.receipt || {};
+  const operationID = receipt.operation ? receipt.operation.id || "" : "";
+  const digest = receipt.content ? receipt.content.digest || "" : "";
+  const target = receipt.target || null;
+  const formedID = target && target.mode === "new" && receipt.session ? receipt.session.session_id || "" : "";
+  showTech("send-tech-wrap", "send-tech", ["input " + operationID, digest ? "digest " + digest : "", formedID ? "session " + formedID : ""].filter(Boolean).join(" · "));
   if (body.outcome === "accepted" || body.outcome === "replayed") {
-    const digest = body.receipt && body.receipt.content ? body.receipt.content.digest : "";
-    const target = body.receipt && body.receipt.target ? body.receipt.target : null;
-    const formed = target && target.mode === "new" && body.receipt.session ? " It formed the session " + body.receipt.session.session_id + "." : "";
-    return "Operation " + (body.receipt && body.receipt.operation ? body.receipt.operation.id : "") + ": " + body.outcome + ". The Agent acknowledged the input" + (digest ? " with " + digest : "") + "; this is a receipt, not a model answer." + formed;
+    return "Input " + body.outcome + ". The Agent acknowledged the input; this is a receipt, not a model answer." + (formedID ? " It formed a new session." : "");
   }
   if (body.outcome === "refused") return "Input refused: " + refusalText(body.refusal) + ".";
   if (body.outcome === "not-sent") return "Nothing was sent: " + (body.reason || "the local association could not be stored") + ".";
-  if (body.outcome === "unknown") return "Outcome unknown (" + (body.stage || "commit") + "). Press Send input again to reconcile the same operation, never a new one.";
+  if (body.outcome === "unknown") return "Outcome unknown. Press Send input again to reconcile the same request, never a new one.";
   return "Input returned " + (body.outcome || "an unreadable answer") + ".";
 }
 function inputOperationID(body) {
@@ -1285,7 +1489,8 @@ async function sendInput(event) {
     writePendingInput(pending);
   }
   byId("send").disabled = true;
-  byId("send-state").textContent = "Sending operation " + pending.operation_id + " to session " + selected + "…";
+  byId("send-state").textContent = "Sending your input…";
+  showTech("send-tech-wrap", "send-tech", "input " + pending.operation_id + " · session " + selected);
   try {
     const { body } = await api("/api/sessions/" + encodeURIComponent(selected) + "/inputs", { method: "POST", body: JSON.stringify({ operation_id: pending.operation_id, content_text: pending.content_text }) });
     byId("send-state").textContent = describeInput(body);
@@ -1324,7 +1529,8 @@ async function sendInput(event) {
     }
     if (acceptedInput) await startTurn(selected, acceptedInput, null);
   } catch (error) {
-    byId("send-state").textContent = "Request failed before a state was read: " + error.message + ". Operation " + pending.operation_id + " is kept and reused on the next attempt.";
+    byId("send-state").textContent = "The send request failed before a state was read: " + error.message + ". The input is kept and will be reused on the next attempt.";
+    showTech("send-tech-wrap", "send-tech", "input " + pending.operation_id + " · session " + selected);
   } finally {
     byId("send").disabled = false;
   }
@@ -1338,7 +1544,8 @@ async function startTurn(sessionID, acceptedInputOperationID, existingOperationI
   let operationID = existingOperationID || (pending && pending.input_operation_id === acceptedInputOperationID ? pending.operation_id : "");
   if (!operationID) operationID = newOperationId();
   writePendingTurn({ session_id: sessionID, operation_id: operationID, input_operation_id: acceptedInputOperationID });
-  byId("turn-state").textContent = "Starting turn with operation " + operationID + " for accepted input " + acceptedInputOperationID + "…";
+  byId("turn-state").textContent = "Starting the turn…";
+  showTech("turn-tech-wrap", "turn-tech", "turn operation " + operationID + " · input " + acceptedInputOperationID);
   byId("retry-turn").hidden = true;
   try {
     const { status, body } = await api("/api/sessions/" + encodeURIComponent(sessionID) + "/turns", {
@@ -1351,7 +1558,8 @@ async function startTurn(sessionID, acceptedInputOperationID, existingOperationI
       const run = ensureRun(turn.run_id, sessionID, turn.turn_id);
       run.inputOperationId = acceptedInputOperationID;
       run.state = turn.state || "turn-started";
-      byId("turn-state").textContent = "Turn " + turn.turn_id + " (" + body.outcome + ") references input " + turn.input_operation_id + " and run " + turn.run_id + ". Subscribing to the run's event stream…";
+      byId("turn-state").textContent = "Turn started; subscribing to the live run stream…";
+      showTech("turn-tech-wrap", "turn-tech", "turn " + turn.turn_id + " · input " + turn.input_operation_id + " · run " + turn.run_id);
       openRunStream(turn.run_id, sessionID, 0);
       renderConversation();
       return;
@@ -1361,10 +1569,12 @@ async function startTurn(sessionID, acceptedInputOperationID, existingOperationI
       byId("turn-state").textContent = "Turn start refused: " + refusalText(body.refusal) + ". The accepted input was not answered; nothing was resent.";
       return;
     }
-    byId("turn-state").textContent = "Turn start outcome unknown (" + (body.stage || "agent-unreachable") + ", status " + status + "). The accepted input operation is kept; retry the same turn operation id, never resend the input.";
+    byId("turn-state").textContent = "Turn start outcome unknown. The accepted input is kept; retry starting the same turn, never resend the input.";
+    showTech("turn-tech-wrap", "turn-tech", "turn operation " + operationID + " · status " + status + " · " + (body.stage || "agent-unreachable"));
     byId("retry-turn").hidden = false;
   } catch (error) {
-    byId("turn-state").textContent = "Turn start request failed before a state was read: " + error.message + ". Retry the same turn operation id; the input is not resent.";
+    byId("turn-state").textContent = "Turn start request failed before a state was read: " + error.message + ". Retry the same turn; the input is not resent.";
+    showTech("turn-tech-wrap", "turn-tech", "turn operation " + operationID);
     byId("retry-turn").hidden = false;
   }
 }
@@ -1455,8 +1665,37 @@ function activeRunFor(sessionID) {
   }
   return latest;
 }
+function captureTranscriptFocus() {
+  const transcript = byId("transcript");
+  const active = document.activeElement;
+  if (!transcript || !active || active === transcript) return "";
+  if (typeof transcript.contains !== "function" || !transcript.contains(active)) return "";
+  let node = active;
+  while (node && node !== transcript) {
+    const key = typeof node.getAttribute === "function" ? node.getAttribute("data-focus-key") : "";
+    if (key) return key;
+    node = node.parentElement;
+  }
+  return "";
+}
+function restoreTranscriptFocus(key) {
+  if (!key) return;
+  const transcript = byId("transcript");
+  if (!transcript || typeof transcript.querySelectorAll !== "function") return;
+  for (const node of transcript.querySelectorAll("[data-focus-key]")) {
+    if (typeof node.getAttribute !== "function" || node.getAttribute("data-focus-key") !== key) continue;
+    let target = node;
+    if (node.tagName === "DETAILS" && typeof node.querySelector === "function") {
+      const summary = node.querySelector("summary");
+      if (summary) target = summary;
+    }
+    if (typeof target.focus === "function") target.focus({ preventScroll: true });
+    return;
+  }
+}
 function renderConversation() {
   const transcript = byId("transcript");
+  const focusKey = captureTranscriptFocus();
   transcript.replaceChildren();
   if (!selected) {
     byId("conversation-state").textContent = "No session selected.";
@@ -1503,10 +1742,11 @@ function renderConversation() {
     controls.hidden = false;
     const stop = byId("stop");
     stop.disabled = active.state === "stopping";
-    if (!byId("stop-state").textContent) byId("stop-state").textContent = "Run " + active.runId + " is " + active.state + ".";
+    if (!byId("stop-state").textContent) byId("stop-state").textContent = "Active run · " + humanizeState(active.state) + ".";
   }
   const pending = readPendingTurn();
   byId("retry-turn").hidden = !(pending && pending.session_id === selected);
+  restoreTranscriptFocus(focusKey);
 }
 function runsForSelected() {
   const out = [];
@@ -1596,6 +1836,7 @@ function markdownInlineNodes(text) {
           link.setAttribute("target", "_blank");
           link.setAttribute("rel", "noopener noreferrer");
           for (const node of markdownInlineNodes(match[1])) link.append(node);
+          if (typeof link.setAttribute === "function") link.setAttribute("data-focus-key", "link:" + link.textContent);
           nodes.push(link);
         } else {
           buffer += match[0];
@@ -1744,6 +1985,34 @@ function renderMarkdown(text) {
 // textContent, never parsed as Markdown or HTML, so a user message cannot become
 // markup. The assistant side keeps the existing safe Markdown renderer. A
 // missing input is shown as an explicit state, never invented locally.
+// humanizeState turns a raw Agent state code into a readable label. The raw code
+// stays reachable in the collapsed technical identifiers.
+function humanizeState(code) {
+  const text = typeof code === "string" ? code.trim() : "";
+  if (!text) return "unknown";
+  return text.replace(/[_-]+/g, " ").replace(/^./, (ch) => ch.toUpperCase());
+}
+// techDetails builds a collapsed "Technical identifiers" disclosure (closed by
+// default), so internal ids and raw codes stay reachable without occupying the
+// main reading line.
+function techDetails(summaryText, lines, keyHint) {
+  const details = document.createElement("details");
+  details.className = "tech-ids";
+  const summary = document.createElement("summary");
+  summary.textContent = summaryText || "Technical identifiers";
+  details.append(summary);
+  const kept = (lines || []).filter((line) => typeof line === "string" && line);
+  for (const line of kept) {
+    const row = document.createElement("p");
+    row.className = "tech-id";
+    row.textContent = line;
+    details.append(row);
+  }
+  if (typeof details.setAttribute === "function") {
+    details.setAttribute("data-focus-key", (keyHint || "tech") + ":" + kept.join("|"));
+  }
+  return details;
+}
 function turnInputText(input) {
   if (!input || !input.content) return "";
   return input.content.kind === "body" && typeof input.content.text === "string" ? input.content.text : "";
@@ -1809,9 +2078,12 @@ function renderUserMessage(input, inputState) {
   const missing = document.createElement("p");
   missing.className = "input-state";
   missing.textContent = inputState === "listed"
-    ? "The Agent listed no input content for this turn (operation " + ((input && input.operation_id) || "unknown") + ")."
+    ? "The Agent listed no input content for this turn."
     : "User input unavailable: input read " + (inputState || "not-read") + ".";
   built.column.append(missing);
+  if (inputState === "listed" && input && input.operation_id) {
+    built.column.append(techDetails("Technical identifiers", ["input " + input.operation_id]));
+  }
   return built.message;
 }
 function renderAssistantMessage(text, streaming) {
@@ -1839,8 +2111,11 @@ function renderTurn(turn, text, streaming, input, inputState, toolRows) {
   article.className = "turn";
   const meta = document.createElement("p");
   meta.className = "meta";
-  meta.textContent = "turn " + (turn.turn_id || "?") + " · run " + (turn.run_id || "?") + " · input " + (turn.input_operation_id || "?") + " · " + (turn.state || "unknown");
+  meta.textContent = "Turn · " + humanizeState(turn.state || (streaming ? "streaming" : "unknown"));
   article.append(meta);
+  article.append(techDetails("Technical identifiers", [
+    "turn " + (turn.turn_id || "?") + " · run " + (turn.run_id || "?") + " · input " + (turn.input_operation_id || "?") + " · " + (turn.state || "unknown")
+  ]));
   const userInput = input || (turn.input_operation_id ? { operation_id: turn.input_operation_id } : null);
   article.append(renderUserMessage(userInput, inputState === undefined ? "not-read" : inputState));
   article.append(renderAssistantMessage(text, streaming));
@@ -1859,8 +2134,9 @@ function renderUnassociatedInput(input, acceptedHere) {
   article.className = "turn pending-user";
   const meta = document.createElement("p");
   meta.className = "meta";
-  meta.textContent = "input " + (input.operation_id || "?") + " · " + (input.state || "state unknown") + " · no turn in the loaded history";
+  meta.textContent = humanizeState(input.state) + " · no turn in the loaded history";
   article.append(meta);
+  article.append(techDetails("Technical identifiers", ["input " + (input.operation_id || "?") + " · " + (input.state || "state unknown")]));
   const content = input.content || { kind: "body", text: input.text || "" };
   article.append(renderUserMessage({ operation_id: input.operation_id, state: input.state, created_at: input.created_at, source: input.source, content }, "listed"));
   const note = document.createElement("p");
@@ -1884,6 +2160,7 @@ function toolDispositionOf(payload) {
 }
 function attachToolChipState(chip, key, detail) {
   if (!key) return;
+  if (typeof chip.setAttribute === "function") chip.setAttribute("data-focus-key", "tool:" + key);
   // Entrance motion only for a record the page has not shown yet: the transcript
   // is rebuilt on every stream event and must not replay animations per delta.
   if (!toolSeenKeys.has(key)) {
@@ -1996,7 +2273,10 @@ function openRunStream(runID, sessionID, afterSeq) {
     es.addEventListener(name, (event) => handleRunEvent(runID, name, event));
   }
   es.onopen = () => {
-    if (selected === run.sessionId) byId("conversation-state").textContent = "Event stream connected for run " + runID + " (resuming after seq " + run.lastSeq + ").";
+    if (selected === run.sessionId) {
+      byId("conversation-state").textContent = "Live stream connected.";
+      setStatusTech("run " + runID + " · resumed after seq " + run.lastSeq);
+    }
   };
   es.onerror = () => handleStreamError(runID);
 }
@@ -2034,7 +2314,8 @@ function handleRunEvent(runID, name, event) {
     closeStream(runID);
     if (selected === run.sessionId) {
       if (run.state === "completed") byId("stop-state").textContent = "";
-      byId("conversation-state").textContent = "Run " + runID + " ended as " + run.state + "; reading durable history.";
+      byId("conversation-state").textContent = "The run ended as " + humanizeState(run.state) + "; reading durable history.";
+      setStatusTech("run " + runID + " · ended " + run.state);
     }
     refreshSessionReads(run.sessionId);
     loadList();
@@ -2047,8 +2328,9 @@ function handleStreamError(runID) {
   run.truncated += 1;
   if (selected === run.sessionId) {
     byId("conversation-state").textContent = run.truncated === 1
-      ? "Event stream interrupted for run " + runID + "; reconnecting with Last-Event-ID…"
-      : "Event stream for run " + runID + " could not be resumed. The run is unfinished/unknown, not completed. Showing the durable history snapshot; nothing was re-run.";
+      ? "Connection interrupted; reconnecting to the live stream…"
+      : "The live stream could not be resumed. The run is unfinished or unknown, not completed. Showing the durable history snapshot; nothing was re-run.";
+    setStatusTech("run " + runID + " · reconnect attempts " + run.truncated);
   }
   if (run.truncated < 2) return;
   run.state = "unknown";
@@ -2075,6 +2357,14 @@ function resumeLatestActiveTurn(sessionID) {
   }
 }
 // STOP CONTROL START (web/test/render-stop-smoke.mjs slices this block)
+// setStatusTech writes the collapsed technical line under the workspace status;
+// the live region (conversation-state) only ever carries human-readable text.
+function setStatusTech(text) {
+  const tech = byId("status-tech");
+  const wrap = byId("status-tech-wrap");
+  if (tech) tech.textContent = text || "";
+  if (wrap) wrap.hidden = !text;
+}
 function handleGlobalKeydown(event) {
   if (event.key !== "Escape" || event.defaultPrevented) return;
   if (renameEditor.isEditing() || !selected) return;
@@ -2097,7 +2387,8 @@ async function stopRun() {
   run.stopOperationID = operationID;
   run.stopPending = true;
   byId("stop").disabled = true;
-  byId("stop-state").textContent = "Sending Stop operation " + operationID + " for run " + run.runId + "…";
+  byId("stop-state").textContent = "Stopping the run…";
+  setStatusTech("stop operation " + operationID + " · run " + run.runId);
   try {
     const { status, body } = await api("/api/runs/" + encodeURIComponent(run.runId) + "/stop", {
       method: "POST",
@@ -2108,7 +2399,8 @@ async function stopRun() {
     if (run.terminal) return;
     if (body.outcome === "stop-requested") {
       run.state = "stopping";
-      byId("stop-state").textContent = "Stop requested (202). The Agent accepted the request but has NOT confirmed the run stopped; a later turn.stopped is the proof.";
+      byId("stop-state").textContent = "Stop requested. The Agent accepted the request but has NOT confirmed the run stopped; a later turn.stopped is the proof.";
+      setStatusTech("stop operation " + operationID + " · status 202 · run " + run.runId);
       byId("stop").disabled = true;
       return;
     }
@@ -2116,17 +2408,20 @@ async function stopRun() {
       run.state = "stopped";
       run.terminal = true;
       closeStream(run.runId);
-      byId("stop-state").textContent = "Stopped (200). The run's terminal state is stopped.";
+      byId("stop-state").textContent = "Stopped. The run's terminal state is stopped.";
+      setStatusTech("stop operation " + operationID + " · status 200 · run " + run.runId);
       await refreshSessionReads(run.sessionId);
       return;
     }
     if (body.outcome === "already-finished") {
-      byId("stop-state").textContent = "Already finished (200). The run was terminal before this Stop; its history was not rewritten.";
+      byId("stop-state").textContent = "Already finished. The run was terminal before this Stop; its history was not rewritten.";
+      setStatusTech("stop operation " + operationID + " · status 200 · run " + run.runId);
       await refreshSessionReads(run.sessionId);
       return;
     }
     if (body.outcome === "stop-unknown") {
-      byId("stop-state").textContent = "Stop outcome unknown (202). The run may still be running; this is not shown as stopped.";
+      byId("stop-state").textContent = "Stop outcome unknown. The run may still be running; this is not shown as stopped.";
+      setStatusTech("stop operation " + operationID + " · status 202 · run " + run.runId);
       byId("stop").disabled = false;
       return;
     }
@@ -2139,10 +2434,12 @@ async function stopRun() {
       byId("stop").disabled = false;
       return;
     }
-    byId("stop-state").textContent = "Stop outcome unknown (" + (body.stage || "agent-unreachable") + ", status " + status + "); retry the same operation id.";
+    byId("stop-state").textContent = "Stop outcome unknown; retry Stop to confirm the same request.";
+    setStatusTech("stop operation " + operationID + " · status " + status + " · " + (body.stage || "agent-unreachable") + " · run " + run.runId);
     byId("stop").disabled = false;
   } catch (error) {
-    byId("stop-state").textContent = "Stop request failed before a state was read: " + error.message + ". Retry the same operation id.";
+    byId("stop-state").textContent = "Stop request failed before a state was read: " + error.message + ". Retry Stop to confirm the same request.";
+    setStatusTech("stop operation " + operationID + " · run " + run.runId);
     byId("stop").disabled = false;
   } finally {
     run.stopPending = false;
@@ -2591,12 +2888,23 @@ function m3ResetBinding() {
   m3Candidate = null;
   m3Evidence = null;
   m3ReviewBound = null;
+  reviewLocked.manifestText = "";
+  reviewLocked.manifestSHA = "";
+  reviewLocked.refs = new Map();
+  const manifestBox = byId("review-manifest");
+  if (manifestBox) manifestBox.value = "";
+  const shaBox = byId("review-manifest-sha");
+  if (shaBox) shaBox.value = "";
+  for (const kind of M3_EVIDENCE_CLASS_ORDER) {
+    const input = byId("review-evidence-" + kind);
+    if (input) input.value = "";
+  }
+  showTech("review-tech-wrap", "review-tech", "");
 }
 // m3OpenReviewDrawer opens the human review panel. Binding does not decide: it
 // only fills the manifest and reference fields the human still reviews.
 function m3OpenReviewDrawer() {
-  const app = document.querySelector(".app");
-  if (app && !app.classList.contains("review-open")) app.classList.add("review-open");
+  setReviewOpen(true);
   const panel = document.querySelector(".review-panel");
   if (panel) panel.open = true;
 }
@@ -2626,6 +2934,18 @@ function m3BindReview() {
     const input = byId("review-evidence-" + kind);
     if (input) input.value = refByKind[kind] || "";
   }
+  // The read-only controls above are display only. Submission, the gate and
+  // decision reads use this page-side snapshot, so nothing written back into a
+  // locked field can change what is sent.
+  reviewLocked.manifestText = JSON.stringify(manifest);
+  reviewLocked.refs = new Map();
+  for (const item of binding.refs) {
+    if (item && typeof item.kind === "string" && typeof item.ref === "string") reviewLocked.refs.set(item.kind, item.ref);
+  }
+  const candidateSHA = m3Candidate && m3Candidate.key && typeof m3Candidate.key.manifest_sha256 === "string" ? m3Candidate.key.manifest_sha256.trim() : "";
+  reviewLocked.manifestSHA = candidateSHA;
+  const boundSHA = byId("review-manifest-sha");
+  if (boundSHA) boundSHA.value = candidateSHA;
   m3ReviewBound = { task_id: taskID, baseline_commit: baseline, write_set_digest: writeSet, diff_sha256: diffSHA };
   m3OpenReviewDrawer();
   renderReviewGate();
@@ -2652,13 +2972,19 @@ const REVIEW_EVIDENCE_CLASSES = [
 ];
 const REVIEW_EVIDENCE_NOTE = "Each evidence class carries an opaque reference (kind + ref) and the content the reviewer supplied. The Agent stores and returns both; this page displays the recorded content and never fetches, resolves or invents an evidence body.";
 function reviewManifestObject() {
-  const text = byId("review-manifest").value.trim();
+  const text = reviewLocked.manifestText.trim();
   if (!text) return null;
   try {
     const value = JSON.parse(text);
     return value && typeof value === "object" && !Array.isArray(value) ? value : null;
   } catch { return null; }
 }
+// reviewLocked is the page-side snapshot of the Agent-provided review facts:
+// the canonical candidate manifest text, its manifest hash and the five evidence
+// references. Only binding (or a recorded decision hash) writes it; the review
+// gate, submit and decision reads never read these values back from the
+// read-only DOM controls. Content and reason are human input and stay live.
+const reviewLocked = { manifestText: "", manifestSHA: "", refs: new Map() };
 function reviewTaskID() {
   const manifest = reviewManifestObject();
   const taskID = manifest && typeof manifest.task_id === "string" ? manifest.task_id.trim() : "";
@@ -2671,28 +2997,19 @@ function reviewEvidenceContent(kind) {
 function reviewEvidenceRefs() {
   const refs = [];
   for (const cls of REVIEW_EVIDENCE_CLASSES) {
-    const input = byId("review-evidence-" + cls.kind);
-    if (!input) continue;
+    const ref = reviewLocked.refs.get(cls.kind) || "";
+    if (!ref) continue;
     const content = reviewEvidenceContent(cls.kind);
     // The class content is packet text for the class; it rides on the class's
-    // first reference so the wire keeps one item per reference.
-    let contentAttached = false;
-    for (const line of input.value.split("\n")) {
-      const ref = line.trim();
-      if (!ref) continue;
-      const item = { kind: cls.kind, ref: ref };
-      if (!contentAttached && content.trim()) {
-        item.content = content;
-        contentAttached = true;
-      }
-      refs.push(item);
-    }
+    // reference so the wire keeps one item per reference.
+    const item = { kind: cls.kind, ref: ref };
+    if (content.trim()) item.content = content;
+    refs.push(item);
   }
   return refs;
 }
 function reviewClassState(cls) {
-  const input = byId("review-evidence-" + cls.kind);
-  const hasRef = !!input && input.value.split("\n").some((line) => line.trim());
+  const hasRef = !!reviewLocked.refs.get(cls.kind);
   const hasContent = !!reviewEvidenceContent(cls.kind).trim();
   return { hasRef: hasRef, hasContent: hasContent };
 }
@@ -2703,7 +3020,7 @@ function reviewMissingClasses() {
   });
 }
 function renderReviewGate() {
-  const text = byId("review-manifest").value.trim();
+  const text = reviewLocked.manifestText.trim();
   const manifest = reviewManifestObject();
   const missing = reviewMissingClasses();
   byId("review-accept").disabled = !manifest || missing.length > 0;
@@ -2889,7 +3206,7 @@ function reviewRequestBody(operationID, manifestText, evidence, decision, reason
     ',"reason":' + JSON.stringify(reason) + "}";
 }
 async function submitReview(decision) {
-  const manifestText = byId("review-manifest").value;
+  const manifestText = reviewLocked.manifestText;
   const manifest = reviewManifestObject();
   if (!manifest) { byId("review-state").textContent = "Load one candidate manifest JSON object before deciding."; return; }
   const taskID = reviewTaskID();
@@ -2924,14 +3241,18 @@ async function submitReview(decision) {
   }
   byId("review-accept").disabled = true;
   byId("review-reject").disabled = true;
-  byId("review-state").textContent = "Recording " + decision + " for task " + taskID + " with operation " + pending.operation_id + "…";
+  byId("review-state").textContent = "Recording the " + decision + " decision…";
+  showTech("review-tech-wrap", "review-tech", "review operation " + pending.operation_id + " · task " + taskID);
   try {
     const { status, body } = await api("/api/review-decisions", { method: "POST", body: reviewRequestBody(pending.operation_id, manifestText, evidence, decision, reason) });
     if (body.outcome === "created" || body.outcome === "replayed") {
       writeJSON(KEYS.review, null);
       const recorded = body.decision || {};
       const sha = recorded.candidate && recorded.candidate.manifest_sha256 ? recorded.candidate.manifest_sha256 : "";
-      if (sha) byId("review-manifest-sha").value = sha;
+      if (sha) {
+        reviewLocked.manifestSHA = sha;
+        byId("review-manifest-sha").value = sha;
+      }
       byId("review-state").textContent = "Decision " + body.outcome + " (status " + status + "): the Agent recorded " + (recorded.decision || decision) + " for candidate " + (sha ? sha.slice(0, 12) + "…" : "unknown") + ". No commit, push, deploy or publication happened.";
       renderReviewDecision(recorded, body.outcome, "");
       return;
@@ -2960,9 +3281,9 @@ async function submitReview(decision) {
 }
 async function readReviewDecision() {
   const taskID = reviewTaskID();
-  if (!taskID) { byId("review-state").textContent = "Load a candidate manifest naming task_id before reading a decision."; return; }
-  const sha = byId("review-manifest-sha").value.trim();
-  if (!/^[0-9a-f]{64}$/.test(sha)) { byId("review-state").textContent = "Enter the candidate manifest SHA-256 (64 lowercase hex digits) to read one candidate's decision."; return; }
+  if (!taskID) { byId("review-state").textContent = "Bind a candidate from the M3 task first; the review manifest is filled from the Agent's candidate."; return; }
+  const sha = reviewLocked.manifestSHA.trim();
+  if (!/^[0-9a-f]{64}$/.test(sha)) { byId("review-state").textContent = "No bound manifest SHA-256 yet. Bind a candidate (or record a decision) first, then read its decision."; return; }
   byId("review-state").textContent = "Reading the decision bound to candidate " + sha.slice(0, 12) + "… for task " + taskID + ".";
   try {
     const { status, body } = await api("/api/review-decisions?task_id=" + encodeURIComponent(taskID) + "&manifest_sha256=" + encodeURIComponent(sha));
@@ -3010,6 +3331,30 @@ async function readReviewHistory() {
     byId("review-state").textContent = "History read failed: " + error.message;
   }
 }
+function setReviewOpen(open) {
+  const app = document.querySelector(".app");
+  if (!app || typeof app.classList.toggle !== "function") return;
+  app.classList.toggle("review-open", !!open);
+  const button = byId("toggle-review");
+  if (button && typeof button.setAttribute === "function") button.setAttribute("aria-expanded", open ? "true" : "false");
+}
+function setSidebarOpen(open) {
+  const app = document.querySelector(".app");
+  if (!app || typeof app.classList.toggle !== "function") return;
+  app.classList.toggle("sidebar-open", !!open);
+  const button = byId("toggle-sidebar");
+  if (button && typeof button.setAttribute === "function") button.setAttribute("aria-expanded", open ? "true" : "false");
+}
+function closeDrawers() {
+  const app = document.querySelector(".app");
+  if (!app || !app.classList) return;
+  const hadSidebar = app.classList.contains("sidebar-open");
+  const hadReview = app.classList.contains("review-open");
+  setSidebarOpen(false);
+  setReviewOpen(false);
+  if (hadSidebar) { const toggle = byId("toggle-sidebar"); if (toggle && toggle.focus) toggle.focus(); }
+  else if (hadReview) { const toggle = byId("toggle-review"); if (toggle && toggle.focus) toggle.focus(); }
+}
 (async function init() {
   byId("create").addEventListener("click", createSession);
   byId("refresh").addEventListener("click", loadList);
@@ -3020,12 +3365,21 @@ async function readReviewHistory() {
   byId("rename-input").addEventListener("keydown", (event) => {
     if (renameEditor.handleKey(event)) event.preventDefault();
   });
-byId("toggle-review").addEventListener("click", () => {
-  const app = document.querySelector(".app");
-  app.classList.toggle("review-open");
-  const panel = document.querySelector(".review-panel");
-  if (app.classList.contains("review-open") && panel) panel.open = true;
-});
+  byId("toggle-sidebar").addEventListener("click", () => {
+    const app = document.querySelector(".app");
+    setSidebarOpen(!(app && app.classList.contains("sidebar-open")));
+  });
+  byId("toggle-review").addEventListener("click", () => {
+    const app = document.querySelector(".app");
+    const open = !(app && app.classList.contains("review-open"));
+    setReviewOpen(open);
+    const panel = document.querySelector(".review-panel");
+    if (open && panel) panel.open = true;
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || event.defaultPrevented) return;
+    closeDrawers();
+  });
   byId("send-form").addEventListener("submit", sendInput);
   byId("stop").addEventListener("click", stopRun);
   // Keyboard path for stopping a live run: Escape sends the same real Stop
@@ -3051,14 +3405,21 @@ byId("toggle-review").addEventListener("click", () => {
   byId("review-read").addEventListener("click", readReviewDecision);
   byId("review-history").addEventListener("click", readReviewHistory);
   const pendingReview = readJSON(KEYS.review);
-  if (pendingReview) byId("review-state").textContent = "Unrecorded review operation " + pendingReview.operation_id + " for task " + pendingReview.task_id + " (" + pendingReview.decision + ") is retained. Submitting the same decision again replays that operation id.";
+  if (pendingReview) {
+    byId("review-state").textContent = "An unrecorded " + (pendingReview.decision || "review") + " decision is retained. Submitting the same decision again replays it safely.";
+    showTech("review-tech-wrap", "review-tech", "review operation " + pendingReview.operation_id + " · task " + pendingReview.task_id);
+  }
   renderReviewGate();
   const pendingCreate = localStorage.getItem(KEYS.pendingCreate);
-  if (pendingCreate) byId("create-state").textContent = "Pending draft operation " + pendingCreate + " is retained. Press New session draft to replay the same local id.";
+  if (pendingCreate) {
+    byId("create-state").textContent = "An earlier draft request is retained. Press New session to replay the same request.";
+    showTech("create-tech-wrap", "create-tech", "draft operation " + pendingCreate);
+  }
   const pending = readPendingInput();
   if (pending) {
     byId("text").value = pending.content_text;
-    byId("send-state").textContent = "Unsent input operation " + pending.operation_id + " for session " + pending.session_id + " is retained.";
+    byId("send-state").textContent = "An unsent input is retained in this page; sending again reuses the same request.";
+    showTech("send-tech-wrap", "send-tech", "input " + pending.operation_id + " · session " + pending.session_id);
   }
   await loadHealth();
   await loadList();

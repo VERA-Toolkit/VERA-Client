@@ -22,6 +22,7 @@ import { runRenameRenderSmoke } from "./render-rename-smoke.mjs";
 import { runToolRenderSmoke } from "./render-tool-smoke.mjs";
 import { runM3SurfaceSmoke } from "./render-m3-smoke.mjs";
 import { runStopRenderSmoke } from "./render-stop-smoke.mjs";
+import { runAccessibilityRenderSmoke } from "./render-accessibility-smoke.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pagePath = resolve(here, "..", "..", "web", "index.html");
@@ -211,6 +212,11 @@ failures.push(...m3.failures);
 // in-flight dedupe and settlement-retry assertions run in this single entry too.
 const stop = await runStopRenderSmoke();
 failures.push(...stop.failures);
+// The accessibility/progressive-disclosure pass (hidden ids, contrast, locked
+// review fields, focus restore, responsive toggles, M3 tokens) lives in the
+// same page; run it here so the single render-smoke entry covers it too.
+const accessibility = runAccessibilityRenderSmoke();
+failures.push(...accessibility.failures);
 
 if (failures.length > 0) {
   console.error("RENDER_SMOKE_FAIL (" + failures.length + " failure(s))");
@@ -224,3 +230,4 @@ console.log("RENAME_RENDER_CHECK_PASS (" + rename.cases + " cases)");
 console.log("TOOL_RENDER_CHECK_PASS (" + tool.cases + " cases)");
 console.log("M3_SURFACE_CHECK_PASS (" + m3.cases + " cases)");
 console.log("STOP_RENDER_CHECK_PASS (" + stop.cases + " cases)");
+console.log("ACCESSIBILITY_RENDER_CHECK_PASS (" + accessibility.cases + " cases)");
