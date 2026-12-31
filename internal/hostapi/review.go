@@ -25,8 +25,8 @@ import (
 //   - it validates any caller-supplied evidence locally: partial, unknown-kind,
 //     duplicate, empty-reference or over-bound evidence is refused before any
 //     request is sent, so a candidate is never shown as acceptable while a
-//     caller-supplied class is not readable (grill decision D8); a decision or
-//     reason that fails the local rules is refused too;
+//     caller-supplied class is not readable (per the reviewer decision rule);
+//     a decision or reason that fails the local rules is refused too;
 //   - it forwards an accept with an empty evidence list unchanged, letting the
 //     Agent derive the canonical five-class packet for a controlled task; a
 //     legacy task is still refused by the Agent, never locally, and the Agent
