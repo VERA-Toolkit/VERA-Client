@@ -109,6 +109,7 @@ export function runM3SurfaceSmoke() {
     ["run: run-1", "state: completed", "status: awaiting_review", "verification: passed", "Awaiting human review"],
     ["Awaiting human review — the precheck failed"],
   );
+  expect("awaiting_review renders as a waiting task row", awaitingRun.children[0].className.includes("task-row") && awaitingRun.children[0].className.includes("task-tone-waiting"));
 
   // 2. running: in progress, with the run's own not_run verification.
   check(
@@ -145,6 +146,14 @@ export function runM3SurfaceSmoke() {
   expect("running gate keeps polling", m3.m3GateTerminal({ status: "running" }) === false);
   expect("awaiting_review ends polling", m3.m3GateTerminal({ status: "awaiting_review" }) === true);
   expect("precheck_failed ends polling", m3.m3GateTerminal({ status: "precheck_failed" }) === true);
+  const failedRun = new FakeElement("div");
+  m3.renderM3Run(failedRun, { run_id: "run-2", state: "completed", gate: { status: "precheck_failed", verification: "not_run" } });
+  expect("precheck_failed renders as a danger task row", failedRun.children[0].className.includes("task-tone-danger"));
+  expect("first task row render carries enter motion", failedRun.children[0].className.includes("task-row-enter"));
+  m3.renderM3Run(failedRun, { run_id: "run-2", state: "completed", gate: { status: "precheck_failed", verification: "not_run" } });
+  expect("identical poll re-render does not replay enter motion", !failedRun.children[0].className.includes("task-row-enter") && failedRun.children[0].className.includes("task-tone-danger"));
+  m3.renderM3Run(failedRun, { run_id: "run-2", state: "running", gate: { status: "running", verification: "not_run" } });
+  expect("changed run state re-enters with enter motion", failedRun.children[0].className.includes("task-row-enter") && failedRun.children[0].className.includes("task-tone-running"));
 
   // 6. The candidate diff is plain text in one <pre>, with the Agent's digest,
   // size and file list. Markup in the diff stays text.
@@ -435,4 +444,3 @@ if (isMain) {
   }
   console.log("M3_SURFACE_CHECK_PASS (" + cases + " cases)");
 }
-
