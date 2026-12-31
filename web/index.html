@@ -29,6 +29,10 @@
   --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
   --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Noto Sans SC", sans-serif;
   --mono: ui-monospace, "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
+  --motion-fast: 140ms;
+  --motion-base: 200ms;
+  --motion-expand: 240ms;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; }
@@ -335,6 +339,69 @@ textarea:focus, input[type="text"]:focus { border-color: var(--accent); outline:
 fieldset { border: 1px solid var(--line); border-radius: 9px; padding: 8px; margin: 6px 0; }
 legend { padding: 0 4px; color: var(--ink-2); font-size: 12px; font-weight: 600; }
 
+/* ---- Interaction polish: tool chips, live task rows, recorded-decision cards ----
+   Visual direction informed by Beautiful UI (beautifului.dev / slev12397/beautiful-ui
+   @ d89776f300474b904958b28c414a50855bfbc181, MIT, Copyright (c) 2026 Shane Levine).
+   No source code or assets copied. Keep state meaning in the existing Agent facts. */
+@keyframes tool-reveal { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes tool-chip-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes task-row-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes task-dot-pulse { 0% { transform: scale(1); opacity: .55; } 70%, 100% { transform: scale(2.4); opacity: 0; } }
+@keyframes record-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+.turn details.tool-chip,
+.turn details.tool-call,
+.turn details.tool-batch { display: block; padding: 0; min-width: 0; max-width: 100%; overflow: hidden; color: var(--ink-2); }
+.turn details.tool-chip > summary { list-style: none; display: flex; align-items: center; gap: 7px; min-width: 0; padding: 6px 9px; cursor: pointer; user-select: none; overflow-wrap: anywhere; transition: transform var(--motion-fast) var(--ease-out); }
+.turn details.tool-chip > summary:active { transform: translateY(1px); }
+.turn details.tool-chip.tool-chip-enter { animation: tool-chip-in var(--motion-base) var(--ease-out) both; }
+.turn details.tool-chip > summary::-webkit-details-marker { display: none; }
+.turn details.tool-chip > summary::after { content: "+"; margin-left: auto; flex: 0 0 auto; color: var(--faint); font: 13px/1 var(--mono); }
+.turn details.tool-chip[open] > summary::after { content: "−"; color: var(--accent); }
+.turn details.tool-chip[open] > summary { background: rgba(122,162,255,.055); }
+.turn details.tool-chip > summary:hover { color: var(--ink); }
+.turn details.tool-chip > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; border-radius: 6px; }
+.tool-chip .chip-dot { width: 6px; height: 6px; flex: 0 0 auto; border-radius: 50%; background: var(--faint); box-shadow: 0 0 0 3px rgba(100,112,132,.16); }
+.tool-chip.tool-executed .chip-dot { background: var(--good); box-shadow: 0 0 0 3px rgba(94,224,160,.13); }
+.tool-chip.tool-denied .chip-dot,
+.tool-chip.tool-failed .chip-dot { background: var(--danger); box-shadow: 0 0 0 3px rgba(255,138,138,.14); }
+.tool-chip.tool-cancelled .chip-dot,
+.tool-chip.tool-unavailable .chip-dot,
+.tool-chip.tool-expired .chip-dot { background: var(--warn); box-shadow: 0 0 0 3px rgba(255,204,102,.14); }
+.tool-chip .tool-name { color: var(--ink); font-weight: 650; overflow-wrap: anywhere; }
+.tool-chip .tool-state { color: var(--muted); }
+.tool-chip.tool-denied .tool-state,
+.tool-chip.tool-failed .tool-state { color: var(--danger); }
+.tool-chip.tool-cancelled .tool-state,
+.tool-chip.tool-unavailable .tool-state,
+.tool-chip.tool-expired .tool-state { color: var(--warn); }
+.tool-chip.tool-executed .tool-state { color: var(--good); }
+.tool-chip .tool-detail { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 4px 12px; padding: 8px 10px 9px; border-top: 1px solid var(--line); background: rgba(11,15,22,.36); }
+.tool-chip .tool-detail.tool-detail-enter { animation: tool-reveal var(--motion-expand) var(--ease-out) both; }
+.tool-chip .tool-field { min-width: 0; overflow-wrap: anywhere; color: var(--muted); font: 10.5px/1.45 var(--mono); }
+.tool-chip .tool-field b { color: var(--ink-2); font-weight: 600; }
+.turn .tool-batch.tool-chip > summary { color: var(--muted); }
+.tool-batch.tool-chip .batch-counts { display: flex; flex-wrap: wrap; gap: 4px 8px; }
+.m3-panel .task-row { position: relative; display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 8px 9px 8px 20px; border: 1px solid var(--line); border-radius: 9px; background: rgba(12,16,22,.4); }
+.m3-panel .task-row.task-row-enter { animation: task-row-in var(--motion-base) var(--ease-out) both; }
+.m3-panel .task-row::before { content: ""; position: absolute; left: 9px; top: 13px; width: 5px; height: 5px; border-radius: 50%; background: var(--faint); box-shadow: 0 0 0 3px rgba(100,112,132,.16); }
+.m3-panel .task-row.task-tone-running { border-color: rgba(122,162,255,.3); }
+.m3-panel .task-row.task-tone-running::before { background: var(--accent); }
+.m3-panel .task-row.task-tone-running::after { content: ""; position: absolute; left: 9px; top: 13px; width: 5px; height: 5px; border-radius: 50%; background: var(--accent); opacity: 0; animation: task-dot-pulse 1.6s var(--ease-out) infinite; }
+.m3-panel .task-row.task-tone-waiting { border-color: rgba(255,204,102,.32); }
+.m3-panel .task-row.task-tone-waiting::before { background: var(--warn); box-shadow: 0 0 0 3px rgba(255,204,102,.14); }
+.m3-panel .task-row.task-tone-danger { border-color: rgba(255,138,138,.34); }
+.m3-panel .task-row.task-tone-danger::before { background: var(--danger); box-shadow: 0 0 0 3px rgba(255,138,138,.14); }
+.m3-panel .task-row.task-tone-done { border-color: rgba(94,224,160,.28); }
+.m3-panel .task-row.task-tone-done::before { background: var(--good); box-shadow: 0 0 0 3px rgba(94,224,160,.13); }
+.m3-panel .task-row .gate-headline { color: var(--ink); font-family: var(--font); font-size: 12px; font-weight: 650; }
+.m3-panel .task-row .m3-gate-line,
+.m3-panel .task-row .m3-fact { overflow-wrap: anywhere; }
+.record { position: relative; animation: record-in var(--motion-base) var(--ease-out); }
+.record.record-accept { border-color: rgba(94,224,160,.32); box-shadow: inset 3px 0 0 var(--good); }
+.record.record-reject { border-color: rgba(255,138,138,.34); box-shadow: inset 3px 0 0 var(--danger); }
+.record.record-stale { border-color: rgba(255,204,102,.45); box-shadow: inset 3px 0 0 var(--warn); }
+.record.record-neutral { box-shadow: inset 3px 0 0 var(--line-2); }
+
 .app.review-open { grid-template-columns: 292px minmax(0, 1fr) 380px; }
 .app.review-open .rail { display: flex; }
 
@@ -433,7 +500,7 @@ legend { padding: 0 4px; color: var(--ink-2); font-size: 12px; font-weight: 600;
     </section>
 
     <div id="run-controls" class="run-bar" hidden>
-      <button id="stop" class="btn secondary small" type="button">Stop this run</button>
+      <button id="stop" class="btn secondary small" type="button" aria-keyshortcuts="Escape" title="Stop this run (Esc)">Stop this run</button>
       <span id="stop-state" class="status" role="status" aria-live="polite"></span>
     </div>
 
@@ -1310,7 +1377,7 @@ function ensureRun(runID, sessionID, turnID) {
   if (!runID) return { runId: "", sessionId: sessionID, turnId: turnID, state: "unknown", text: "", terminal: true, truncated: 0, toolRows: [] };
   let run = runs.get(runID);
   if (!run) {
-    run = { runId: runID, sessionId: sessionID, turnId: turnID, state: "streaming", text: "", terminal: false, truncated: 0, lastSeq: 0, stopOperationID: "", toolRows: [] };
+    run = { runId: runID, sessionId: sessionID, turnId: turnID, state: "streaming", text: "", terminal: false, truncated: 0, lastSeq: 0, stopOperationID: "", stopPending: false, toolRows: [] };
     runs.set(runID, run);
   }
   if (turnID) run.turnId = turnID;
@@ -1809,35 +1876,106 @@ function renderUnassociatedInput(input, acceptedHere) {
 // per round. The page renders the recorded facts only: it never re-derives a
 // success. A denied, cancelled, unknown or partial proposal keeps its own words,
 // and partial is always spelled out next to the batch.
+const toolExpandedKeys = new Set();
+const toolSeenKeys = new Set();
 function toolDispositionOf(payload) {
   const disposition = payload && typeof payload.tool_disposition === "string" ? payload.tool_disposition : "";
   return disposition || "unknown";
 }
+function attachToolChipState(chip, key, detail) {
+  if (!key) return;
+  // Entrance motion only for a record the page has not shown yet: the transcript
+  // is rebuilt on every stream event and must not replay animations per delta.
+  if (!toolSeenKeys.has(key)) {
+    toolSeenKeys.add(key);
+    chip.className = (chip.className + " tool-chip-enter").trim();
+  }
+  const restoring = toolExpandedKeys.has(key);
+  chip.open = restoring;
+  if (typeof chip.addEventListener === "function") {
+    let restored = restoring;
+    chip.addEventListener("toggle", () => {
+      if (chip.open) toolExpandedKeys.add(key); else toolExpandedKeys.delete(key);
+      if (chip.open && !restored && detail && typeof detail.className === "string") {
+        detail.className = (detail.className + " tool-detail-enter").trim();
+      }
+      restored = false;
+    });
+  }
+}
+function toolField(label, value) {
+  const field = document.createElement("span");
+  field.className = "tool-field";
+  field.textContent = label + ": " + value;
+  return field;
+}
 function renderToolCall(payload) {
   const record = payload || {};
   const disposition = toolDispositionOf(record);
-  const row = document.createElement("p");
-  row.className = "tool-call tool-" + disposition;
-  const parts = [typeof record.tool === "string" && record.tool ? record.tool : "(unnamed tool)", disposition];
-  if (typeof record.reason === "string" && record.reason) parts.push(record.reason);
-  if (typeof record.output_bytes === "number" && record.output_bytes > 0) parts.push(record.output_bytes + " B");
-  if (typeof record.output_ref === "string" && record.output_ref) parts.push(record.output_ref);
-  if (typeof record.tool_call_id === "string" && record.tool_call_id) parts.push(record.tool_call_id);
-  if (record.partial === true) parts.push("partial");
-  row.textContent = "tool · " + parts.join(" · ");
+  const toolName = typeof record.tool === "string" && record.tool ? record.tool : "(unnamed tool)";
+  const row = document.createElement("details");
+  row.className = "tool-call tool-chip tool-" + disposition;
+  const summary = document.createElement("summary");
+  summary.className = "tool-summary";
+  const dot = document.createElement("span");
+  dot.className = "chip-dot";
+  const prefix = document.createElement("span");
+  prefix.textContent = "tool · ";
+  const name = document.createElement("span");
+  name.className = "tool-name";
+  name.textContent = toolName;
+  const separator = document.createElement("span");
+  separator.textContent = " · ";
+  const state = document.createElement("span");
+  state.className = "tool-state";
+  state.textContent = disposition;
+  summary.append(dot, prefix, name, separator, state);
+  if (record.partial === true) {
+    const partial = document.createElement("span");
+    partial.className = "tool-state";
+    partial.textContent = " · partial";
+    summary.append(partial);
+  }
+  row.append(summary);
+  const detail = document.createElement("div");
+  detail.className = "tool-detail";
+  if (typeof record.reason === "string" && record.reason) detail.append(toolField("reason", record.reason));
+  if (typeof record.output_bytes === "number" && record.output_bytes > 0) detail.append(toolField("output_bytes", record.output_bytes + " B"));
+  if (typeof record.output_ref === "string" && record.output_ref) detail.append(toolField("output_ref", record.output_ref));
+  if (typeof record.tool_call_id === "string" && record.tool_call_id) detail.append(toolField("tool_call_id", record.tool_call_id));
+  if (record.partial === true) detail.append(toolField("partial", "true"));
+  if (detail.children.length === 0) detail.append(toolField("disposition", disposition));
+  row.append(detail);
+  attachToolChipState(row, "call:" + (record.tool_call_id || toolName) + ":" + (record.batch_id || ""), detail);
   return row;
 }
 function renderToolBatch(payload) {
   const record = payload || {};
-  const row = document.createElement("p");
-  row.className = "tool-batch";
   const counts = record.dispositions && typeof record.dispositions === "object" ? record.dispositions : {};
   const keys = Object.keys(counts).sort();
   const spread = keys.length > 0 ? keys.map((key) => key + " " + counts[key]).join(", ") : "no disposition recorded";
   const round = typeof record.round === "number" ? record.round : "?";
   const calls = typeof record.calls === "number" ? record.calls : 0;
   const executed = typeof record.executed === "number" ? record.executed : 0;
-  row.textContent = "tool batch · round " + round + " · " + calls + " call(s) · executed " + executed + " · " + spread + (record.partial === true ? " · partial" : "");
+  const row = document.createElement("details");
+  row.className = "tool-batch tool-chip";
+  const summary = document.createElement("summary");
+  summary.className = "tool-summary";
+  const dot = document.createElement("span");
+  dot.className = "chip-dot";
+  const text = document.createElement("span");
+  text.textContent = "tool batch · round " + round + " · " + calls + " call(s)" + (record.partial === true ? " · partial" : "");
+  summary.append(dot, text);
+  row.append(summary);
+  const detail = document.createElement("div");
+  detail.className = "tool-detail";
+  const countsLine = document.createElement("span");
+  countsLine.className = "tool-field batch-counts";
+  countsLine.textContent = "executed " + executed + " · " + spread;
+  detail.append(countsLine);
+  if (record.partial === true) detail.append(toolField("partial", "true"));
+  row.append(detail);
+  attachToolChipState(row, "batch:" + (record.batch_id || ("round:" + round)), detail);
   return row;
 }
 function renderToolRow(record) {
@@ -1865,6 +2003,9 @@ function openRunStream(runID, sessionID, afterSeq) {
 function handleRunEvent(runID, name, event) {
   const run = runs.get(runID);
   if (!run) return;
+  // A terminal run is settled: late or replayed frames must not append text or
+  // flip a stopped run back to completed.
+  if (run.terminal) { closeStream(runID); return; }
   let envelope = {};
   try { envelope = JSON.parse(event.data || "{}"); } catch { envelope = {}; }
   if (envelope.seq) run.lastSeq = envelope.seq;
@@ -1933,11 +2074,28 @@ function resumeLatestActiveTurn(sessionID) {
     }
   }
 }
+// STOP CONTROL START (web/test/render-stop-smoke.mjs slices this block)
+function handleGlobalKeydown(event) {
+  if (event.key !== "Escape" || event.defaultPrevented) return;
+  if (renameEditor.isEditing() || !selected) return;
+  const run = activeRunFor(selected);
+  if (!run) return;
+  event.preventDefault();
+  // stopRun itself dedupes an in-flight Stop request. While stopping (a 202 was
+  // accepted, waiting for the real turn.stopped proof) Escape only returns focus.
+  if (run.state !== "stopping") stopRun();
+  byId("text").focus();
+}
 async function stopRun() {
   const run = activeRunFor(selected);
   if (!run) { byId("stop-state").textContent = "No active run to stop."; return; }
+  // One Stop request in flight per run: repeated Escape/Stop while the request is
+  // pending must not send a second POST. The flag clears when the request settles
+  // so a retryable outcome (unknown/refused/network error) can be sent again.
+  if (run.stopPending) return;
   const operationID = run.stopOperationID || newOperationId();
   run.stopOperationID = operationID;
+  run.stopPending = true;
   byId("stop").disabled = true;
   byId("stop-state").textContent = "Sending Stop operation " + operationID + " for run " + run.runId + "…";
   try {
@@ -1945,6 +2103,9 @@ async function stopRun() {
       method: "POST",
       body: JSON.stringify({ operation_id: operationID })
     });
+    // The run may have settled while this Stop was in flight; a late Stop answer
+    // must not reopen a terminal run or overwrite its stopped state.
+    if (run.terminal) return;
     if (body.outcome === "stop-requested") {
       run.state = "stopping";
       byId("stop-state").textContent = "Stop requested (202). The Agent accepted the request but has NOT confirmed the run stopped; a later turn.stopped is the proof.";
@@ -1983,8 +2144,11 @@ async function stopRun() {
   } catch (error) {
     byId("stop-state").textContent = "Stop request failed before a state was read: " + error.message + ". Retry the same operation id.";
     byId("stop").disabled = false;
+  } finally {
+    run.stopPending = false;
   }
 }
+// STOP CONTROL END
 // ---- M3 task surface (#503 Leg 2) ----
 // M3 RENDERER START
 // The M3 task surface shows exactly what the Agent's /api/m3 proxy returned. The
@@ -2028,6 +2192,13 @@ function m3GateLines(gate) {
 function m3GateTerminal(gate) {
   const status = gate && typeof gate.status === "string" ? gate.status : "";
   return status !== "" && status !== "running";
+}
+function m3GateTone(status) {
+  if (status === "running") return "running";
+  if (status === "awaiting_review") return "waiting";
+  if (status === "precheck_failed" || status === "precheck_error" || status === "verification_error" || status === "run_failed" || status === "run_unknown") return "danger";
+  if (status === "run_stopped") return "muted";
+  return "unknown";
 }
 // m3ContentKeys names the top-level keys of one evidence content document. The
 // body is never expanded into the page.
@@ -2130,8 +2301,20 @@ function renderM3Run(container, run) {
   if (!container) return;
   container.replaceChildren();
   const record = run || {};
-  m3AppendLine(container, "m3-fact", "run: " + (record.run_id || "not recorded") + " · state: " + (record.state || "unknown") + " · ended_at: " + (record.ended_at || "null (not ended)"));
-  for (const line of m3GateLines(record.gate)) m3AppendLine(container, "m3-gate-line", line);
+  const gate = record.gate && typeof record.gate === "object" ? record.gate : null;
+  const status = gate && typeof gate.status === "string" ? gate.status : "";
+  const factsLine = "run: " + (record.run_id || "not recorded") + " · state: " + (record.state || "unknown") + " · ended_at: " + (record.ended_at || "null (not ended)");
+  const gateLines = m3GateLines(record.gate);
+  const rowKey = [factsLine].concat(gateLines).join("\n");
+  const row = document.createElement("div");
+  // Enter motion only when the rendered facts change (or on the first render),
+  // not on every identical poll response.
+  const enter = container.__taskRowKey !== rowKey;
+  container.__taskRowKey = rowKey;
+  row.className = "task-row task-tone-" + m3GateTone(status) + (enter ? " task-row-enter" : "");
+  m3AppendLine(row, "m3-fact", factsLine);
+  gateLines.forEach((line, index) => m3AppendLine(row, index === 0 ? "m3-gate-line gate-headline" : "m3-gate-line", line));
+  container.append(row);
 }
 function renderM3Candidate(container, candidate) {
   if (!container) return;
@@ -2341,6 +2524,9 @@ async function m3PollRun() {
   m3PollCount += 1;
   try {
     const { status, body } = await api("/api/m3/tasks/" + encodeURIComponent(taskID) + "/runs/" + encodeURIComponent(runID));
+    // A poll that answers after a newer turn/run replaced this one is stale and
+    // must not paint over the newer run.
+    if (taskID !== m3TaskID || runID !== m3RunID) return;
     if (body && body.outcome === "found" && body.run) {
       renderM3Run(byId("m3-gate"), body.run);
       const gate = body.run.gate || null;
@@ -2358,6 +2544,7 @@ async function m3PollRun() {
     }
     m3SetState("m3-run-state", m3FailureText(status, body) + " Polling stopped.");
   } catch (error) {
+    if (taskID !== m3TaskID || runID !== m3RunID) return;
     m3SetState("m3-run-state", "Run read failed: " + error.message + ". Polling stopped; read the run again to continue.");
   }
 }
@@ -2557,7 +2744,9 @@ function renderReviewDecision(decision, suffix, stale, summary) {
   const container = byId("review-record");
   container.replaceChildren();
   const article = document.createElement("article");
-  article.className = "record";
+  const verdict = decision && typeof decision.decision === "string" ? decision.decision.toLowerCase() : "";
+  const recordTone = stale ? "stale" : (verdict === "accept" || verdict === "accepted") ? "accept" : (verdict === "reject" || verdict === "rejected") ? "reject" : "neutral";
+  article.className = "record record-" + recordTone;
   const heading = document.createElement("h3");
   heading.textContent = "Recorded human decision" + (suffix ? " (" + suffix + ")" : "");
   article.append(heading);
@@ -2839,6 +3028,11 @@ byId("toggle-review").addEventListener("click", () => {
 });
   byId("send-form").addEventListener("submit", sendInput);
   byId("stop").addEventListener("click", stopRun);
+  // Keyboard path for stopping a live run: Escape sends the same real Stop
+  // operation as the button (the Agent still decides the outcome) and returns
+  // focus to the input where the user can continue. The rename editor keeps
+  // its own Escape handling.
+  document.addEventListener("keydown", handleGlobalKeydown);
   byId("retry-turn").addEventListener("click", retryTurn);
   byId("m3-open").addEventListener("click", m3OpenTask);
   byId("m3-turn").addEventListener("click", m3StartTurn);

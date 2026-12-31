@@ -21,6 +21,7 @@ import { runTranscriptRenderSmoke } from "./render-transcript-smoke.mjs";
 import { runRenameRenderSmoke } from "./render-rename-smoke.mjs";
 import { runToolRenderSmoke } from "./render-tool-smoke.mjs";
 import { runM3SurfaceSmoke } from "./render-m3-smoke.mjs";
+import { runStopRenderSmoke } from "./render-stop-smoke.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pagePath = resolve(here, "..", "..", "web", "index.html");
@@ -121,6 +122,7 @@ check(
   ],
   ["No evidence was recorded", "Evidence classes recorded", "This class has no recorded content."],
 );
+if (!record.children[0].className.includes("record-accept")) failures.push("full: accepted record keeps the recorded accept tone");
 
 // 2. Summary row: evidence_count but no evidence array. Must render the count
 // and must never claim the decision recorded no evidence.
@@ -171,6 +173,7 @@ check(
   ],
   ["No evidence was recorded"],
 );
+if (!record.children[0].className.includes("record-stale")) failures.push("stale: stale record has the stale tone");
 
 // 4. Empty cases: a zero-count summary says "records no evidence reference";
 // a genuinely empty full record is the only place allowed to say "No evidence".
@@ -204,6 +207,10 @@ failures.push(...tool.failures);
 // same page; its renderer and page wiring stay in this single smoke entry too.
 const m3 = runM3SurfaceSmoke();
 failures.push(...m3.failures);
+// The Stop control block (Escape handler + stopRun) lives in the same page; its
+// in-flight dedupe and settlement-retry assertions run in this single entry too.
+const stop = await runStopRenderSmoke();
+failures.push(...stop.failures);
 
 if (failures.length > 0) {
   console.error("RENDER_SMOKE_FAIL (" + failures.length + " failure(s))");
@@ -216,3 +223,4 @@ console.log("TRANSCRIPT_RENDER_CHECK_PASS (" + transcript.cases + " cases)");
 console.log("RENAME_RENDER_CHECK_PASS (" + rename.cases + " cases)");
 console.log("TOOL_RENDER_CHECK_PASS (" + tool.cases + " cases)");
 console.log("M3_SURFACE_CHECK_PASS (" + m3.cases + " cases)");
+console.log("STOP_RENDER_CHECK_PASS (" + stop.cases + " cases)");

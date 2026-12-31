@@ -84,6 +84,17 @@ export function runToolRenderSmoke() {
   expect("executed output ref", text(executed).includes("output/1"));
   expect("executed call id", text(executed).includes("call-list"));
   expect("executed class", executed.className.includes("tool-executed"));
+  expect("executed tool chip is a native details disclosure", executed.tag === "details" && executed.className.includes("tool-chip") && executed.children[0].tag === "summary");
+  expect("first render of a tool chip carries enter motion", executed.className.includes("tool-chip-enter"));
+  const executedAgain = call({
+    tool_call_id: "call-list",
+    tool: "list_files",
+    tool_disposition: "executed",
+    output_ref: "output/1",
+    output_bytes: 4096,
+    batch_id: "batch-1",
+  });
+  expect("re-render of the same tool chip does not replay enter motion", !executedAgain.className.includes("tool-chip-enter") && executedAgain.className.includes("tool-chip"));
 
   const denied = call({
     tool_call_id: "call-write",
@@ -115,6 +126,7 @@ export function runToolRenderSmoke() {
     partial: false,
   });
   const batchText = text(batch);
+  expect("batch tool chip is a native details disclosure", batch.tag === "details" && batch.className.includes("tool-chip") && batch.children[0].tag === "summary");
   expect("batch round", batchText.includes("round 2"));
   expect("batch calls", batchText.includes("3 call(s)"));
   expect("batch executed count", batchText.includes("executed 2"));
