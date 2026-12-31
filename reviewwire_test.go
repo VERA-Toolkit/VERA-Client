@@ -338,8 +338,10 @@ func TestReviewCreateForwardsManifestRawText(t *testing.T) {
 }
 
 // TestReviewCreateBounds pins the shared packet bounds at the library boundary:
-// an accept needs reference plus content in every class, and a manifest or
-// content over its bound is refused before any request is sent.
+// when caller evidence is supplied, an accept needs reference plus content in
+// every class, and a manifest or content over its bound is refused before any
+// request is sent. An empty evidence list is forwarded for Agent canonical
+// derivation (see the canonical-evidence regression tests).
 func TestReviewCreateBounds(t *testing.T) {
 	host := newM1Host(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)

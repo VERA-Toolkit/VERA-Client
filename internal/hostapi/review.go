@@ -22,10 +22,15 @@ import (
 //   - it displays the candidate manifest and, for each of the five mandatory
 //     evidence classes, the opaque reference plus the bounded content the
 //     reviewer supplied;
-//   - it refuses an accept that is missing any of the five mandatory evidence
-//     classes, or whose class content is missing or over its bound, so a
-//     candidate can never be shown as acceptable while one class is not
-//     readable (grill decision D8);
+//   - it validates any caller-supplied evidence locally: partial, unknown-kind,
+//     duplicate, empty-reference or over-bound evidence is refused before any
+//     request is sent, so a candidate is never shown as acceptable while a
+//     caller-supplied class is not readable (grill decision D8); a decision or
+//     reason that fails the local rules is refused too;
+//   - it forwards an accept with an empty evidence list unchanged, letting the
+//     Agent derive the canonical five-class packet for a controlled task; a
+//     legacy task is still refused by the Agent, never locally, and the Agent
+//     remains the final authority over every decision;
 //   - it never resolves a reference to content, never fetches a body, never
 //     labels a source, never commits, pushes, deploys or publishes, and calls
 //     no model, Router or tool. The content is packet text the reviewer typed,
@@ -168,9 +173,11 @@ type reviewStaleResponse struct {
 	Latest  reviewDecisionSummaryView `json:"latest"`
 }
 
-// createReviewDecision forwards one human decision. The five-class gate and the
-// decision/reason rules are checked locally first, so the page cannot offer an
-// accept the Agent would refuse; the Agent then re-validates everything.
+// createReviewDecision forwards one human decision. Decision/reason rules and
+// any supplied evidence are checked locally first; an accept with no caller
+// evidence is forwarded unchanged so the Agent can derive its canonical
+// controlled-change packet. The Agent remains the authority and re-validates
+// every decision.
 func (h *handler) createReviewDecision(w http.ResponseWriter, r *http.Request) {
 	if rejectSelfAssertedQuery(w, r) {
 		return
@@ -360,11 +367,22 @@ func validateReviewCandidate(raw json.RawMessage) error {
 	return nil
 }
 
-// normalizeReviewEvidence validates and de-duplicates the five evidence classes
-// and enforces the shared content bounds. It returns the evidence list and a
-// closed refusal reason ("" when usable). Accept requires a reference and its
-// content in every mandatory class; reject may carry none.
+// normalizeReviewEvidence validates and de-duplicates any caller-supplied
+// evidence and enforces the shared content bounds. It returns the evidence list
+// and a closed refusal reason ("" when usable). An empty list is forwarded so a
+// controlled-change Agent can derive its canonical five-class packet for an
+// accept; a legacy task's Agent still refuses it. Any supplied partial,
+// unknown-kind, duplicate, empty-reference or over-bound evidence is refused
+// locally, and reject may carry none.
 func normalizeReviewEvidence(refs []reviewEvidenceWire, decision string) ([]client.ReviewEvidenceRef, string) {
+	// Current Agent contract: for a controlled-change task the module derives
+	// its canonical five-class packet itself; caller evidence is optional and,
+	// when supplied, must equal that packet. An accept with no caller evidence
+	// is therefore forwarded unchanged so the Agent remains the authority (a
+	// legacy task still receives the Agent's own refusal).
+	if len(refs) == 0 {
+		return nil, ""
+	}
 	evidence := make([]client.ReviewEvidenceRef, 0, len(refs))
 	seen := make(map[string]bool, len(refs))
 	classes := make(map[string]bool, len(refs))
