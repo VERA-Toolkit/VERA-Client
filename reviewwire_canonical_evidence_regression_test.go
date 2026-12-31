@@ -41,6 +41,9 @@ func TestReviewCreateForwardsZeroEvidenceForCanonicalAgentPacket(t *testing.T) {
 	if sent.Decision != "accept" || len(sent.Evidence) != 0 {
 		t.Fatalf("forwarded body evidence = %d entries, decision=%q; want accept with absent/empty evidence", len(sent.Evidence), sent.Decision)
 	}
+	if got := host.count(); got != 1 {
+		t.Fatalf("requests = %d, want the single Agent authority request", got)
+	}
 }
 
 // Direct regression: zero evidence is forwarded, not accepted locally. A
