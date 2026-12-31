@@ -200,7 +200,7 @@ export function runAccessibilityRenderSmoke() {
     expect("first-screen draft status is human", !init.includes("\"Pending draft operation \" + pendingCreate"));
     expect("first-screen unsent input status is human", !init.includes("\"Unsent input operation \" + pending.operation_id"));
     expect("first-screen technical ids use the tech disclosure", init.includes("showTech(\"review-tech-wrap\"") && init.includes("showTech(\"create-tech-wrap\"") && init.includes("showTech(\"send-tech-wrap\""));
-    expect("M3 status lines are human and technical facts stay collapsed", page.includes('m3SetState("m3-run-state", "Starting one turn…")') && page.includes('m3SetState("m3-task-state", "Opening the M3 task…")') && page.includes('m3SetTech("run " + m3RunID'));
+    expect("M3 status lines are human and technical facts stay collapsed", page.includes('m3SetState("m3-run-state", "Starting one turn…")') && page.includes('m3SetState("m3-task-state", "Opening the M3 task…")') && page.includes('m3SetTech("run", "run " + m3RunID'));
     const turnBlock = slice(page, "async function startTurn(", "function retryTurn(");
     expect("turn start status line is human", turnBlock.includes("Starting the turn…") && !/turn-state"\)\.textContent\s*=\s*"Starting turn with operation/.test(turnBlock));
     expect("turn start details collapse turn/input/run ids", turnBlock.includes("showTech(\"turn-tech-wrap\", \"turn-tech\"") && turnBlock.includes("turn.input_operation_id") && turnBlock.includes("turn.run_id"));
@@ -382,10 +382,11 @@ export function runAccessibilityRenderSmoke() {
     const stopSource = slice(page, "// STOP CONTROL START", "// STOP CONTROL END");
     expect("drawer Escape is handled before the stop shortcut", stopSource.indexOf("if (anyDrawerOpen())") >= 0 && stopSource.indexOf("if (anyDrawerOpen())") < stopSource.indexOf("stopRun()"));
     expect("drawer Escape consumes the event and closes drawers", /if \(anyDrawerOpen\(\)\) \{[\s\S]*?event\.preventDefault\(\);[\s\S]*?closeDrawers\(\);[\s\S]*?return;/.test(stopSource));
+    expect("repeated Escape events from a held key are ignored", stopSource.includes("if (event.repeat) return;") && stopSource.indexOf("if (event.repeat) return;") < stopSource.indexOf("if (anyDrawerOpen())"));
     expect("only one Escape handler decides (no separate closing listener)", !page.includes('document.addEventListener("keydown", (event) => {\n    if (event.key !== "Escape" || event.defaultPrevented) return;\n    closeDrawers();'));
     expect("M3 panel has a technical identifiers disclosure", page.includes('id="m3-tech-wrap"') && page.includes('id="m3-tech"'));
     expect("M3 status lines keep task/run ids out of the live text", !page.includes('"Opening task " + taskID') && !page.includes('"Starting one turn for task " + m3TaskID') && !page.includes('"Run " + m3RunID + " " + body.outcome'));
-    expect("M3 technical details collapse task/run/status facts", page.includes('m3SetTech("task " + taskID') && page.includes('m3SetTech("run " + m3RunID') && page.includes('m3SetTech("task " + m3TaskID'));
+    expect("M3 technical details collapse task/run/status facts", page.includes('m3SetTech("open", "task " + taskID') && page.includes('m3SetTech("run", "run " + m3RunID') && page.includes('m3SetTech("candidate", "task " + m3TaskID'));
     const toggleHiddenAt = css.indexOf(".nav-toggle { display: none; }");
     const media720At = css.indexOf("@media (max-width: 720px) {");
     expect("sidebar toggle is hidden on wide screens", toggleHiddenAt >= 0 && media720At > toggleHiddenAt);
@@ -437,8 +438,8 @@ export function runAccessibilityRenderSmoke() {
         refreshSessionReads: async () => {},
         refusalText: (r) => String(r || "refused"),
       });
-      const pressEscape = () => {
-        const ev = { key: "Escape", defaultPrevented: false, stopped: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() { this.stopped = true; } };
+      const pressEscape = (repeat) => {
+        const ev = { key: "Escape", repeat: !!repeat, defaultPrevented: false, stopped: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() { this.stopped = true; } };
         control.handleGlobalKeydown(ev);
         return ev;
       };
@@ -490,6 +491,52 @@ export function runAccessibilityRenderSmoke() {
     idle.setRun(null);
     idle.pressEscape();
     expect("no drawer and no run: no Stop is sent", idle.apiCalls.length === 0 && idle.elements.text.focused === 0);
+
+    // 6. A held Escape fires repeat keydowns after the drawer already closed.
+    //    Repeats must not fall through to the stop shortcut; a fresh press after
+    //    the key is released works again per the drawer state.
+    const held = build();
+    const heldRun = { runId: "run-6", sessionId: "s-1", state: "streaming", terminal: false };
+    held.setRun(heldRun);
+    held.classes.add("review-open");
+    held.elements["toggle-review"].attrs["aria-expanded"] = "true";
+    const h1 = held.pressEscape(false);
+    const h2 = held.pressEscape(true);
+    const h3 = held.pressEscape(true);
+    expect("held Escape: first press consumes the event and closes the drawer", h1.defaultPrevented === true && held.classes.has("review-open") === false && held.elements["toggle-review"].focused === 1);
+    expect("held Escape: repeat events are ignored (no Stop, no extra focus)", h2.defaultPrevented === false && h3.defaultPrevented === false && held.apiCalls.length === 0 && held.elements["stop-state"].textContent === "" && held.elements.text.focused === 0 && held.elements["toggle-review"].focused === 1);
+    const freshClosed = held.pressEscape(false);
+    expect("fresh press after release, drawer closed: stops the run once and focuses input", freshClosed.defaultPrevented === true && held.apiCalls.length === 1 && /\/runs\/run-6\/stop$/.test(held.apiCalls[0].path) && heldRun.stopOperationID === "op-stop-1" && held.elements.text.focused === 1);
+    heldRun.stopPending = false;
+    held.classes.add("review-open");
+    held.elements["toggle-review"].attrs["aria-expanded"] = "true";
+    const freshDrawer = held.pressEscape(false);
+    expect("fresh press after release, drawer open: closes the drawer without another Stop", freshDrawer.defaultPrevented === true && held.classes.has("review-open") === false && held.apiCalls.length === 1 && held.elements["toggle-review"].focused === 2);
+  });
+
+  // The M3 technical disclosure keeps one line per stage instead of overwriting.
+  check("M3 technical lines keep every stage and reset on a new task", () => {
+    const source = slice(page, "const m3TechByStage = new Map();", "function m3WriteSetAllow()");
+    const shown = [];
+    const factory = new Function("showTech", source + "\nreturn { m3SetTech, m3ResetTech, m3TechByStage };");
+    const api = factory((wrapId, techId, text) => { shown.push({ wrapId, techId, text }); });
+    api.m3SetTech("open", "task t-1 · outcome opened");
+    api.m3SetTech("turn", "task t-1 · turn operation op-1");
+    api.m3SetTech("run", "run run-1 · outcome started · status 200");
+    api.m3SetTech("gate", "run run-1 · gate awaiting_review");
+    api.m3SetTech("candidate", "task t-1 · status 200");
+    const full = shown[shown.length - 1];
+    expect("all stages are kept in one disclosure text", full.wrapId === "m3-tech-wrap" && full.techId === "m3-tech" && full.text.includes("open: task t-1 · outcome opened") && full.text.includes("turn: task t-1 · turn operation op-1") && full.text.includes("run: run run-1 · outcome started · status 200") && full.text.includes("gate: run run-1 · gate awaiting_review") && full.text.includes("candidate: task t-1 · status 200"));
+    expect("stage lines keep insertion order", full.text.indexOf("open:") < full.text.indexOf("turn:") && full.text.indexOf("turn:") < full.text.indexOf("run:") && full.text.indexOf("run:") < full.text.indexOf("gate:") && full.text.indexOf("gate:") < full.text.indexOf("candidate:"));
+    api.m3SetTech("run", "run run-2 · state running");
+    const updated = shown[shown.length - 1].text;
+    expect("updating one stage keeps the earlier gate and candidate lines", updated.includes("run: run run-2 · state running") && !updated.includes("run run-1 · outcome started") && updated.includes("gate: run run-1 · gate awaiting_review") && updated.includes("candidate: task t-1 · status 200"));
+    api.m3SetTech("evidence", "task t-1 · status 200");
+    const withEvidence = shown[shown.length - 1].text;
+    expect("reading evidence after candidate keeps both stages and the run/gate lines", withEvidence.includes("candidate: task t-1 · status 200") && withEvidence.includes("evidence: task t-1 · status 200") && withEvidence.includes("gate: run run-1 · gate awaiting_review"));
+    api.m3ResetTech();
+    const cleared = shown[shown.length - 1];
+    expect("reset clears every stage line", cleared.text === "" && api.m3TechByStage.size === 0);
   });
 
   // M3 tokens: roles, containers, state layers, type and spacing scales; no dead --shadow.

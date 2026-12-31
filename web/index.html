@@ -2395,6 +2395,11 @@ function anyDrawerOpen() {
 }
 function handleGlobalKeydown(event) {
   if (event.key !== "Escape" || event.defaultPrevented) return;
+  // A held key fires repeated keydown events. Only the initial press may act:
+  // the first Escape closes a drawer or stops a run, and the repeats of that
+  // same press must not fall through and stop a run after the drawer closed.
+  // A fresh press after keyup (repeat false) works again per current state.
+  if (event.repeat) return;
   if (anyDrawerOpen()) {
     event.preventDefault();
     if (typeof event.stopPropagation === "function") event.stopPropagation();
@@ -2758,8 +2763,21 @@ function m3SetState(id, text) {
   const node = byId(id);
   if (node) node.textContent = text;
 }
-function m3SetTech(text) {
-  showTech("m3-tech-wrap", "m3-tech", text);
+// m3TechByStage keeps one technical line per stage (open/turn/run/gate/
+// candidate/evidence) so a later read never overwrites an earlier run or gate
+// fact; the disclosure shows every stage still known in stage order.
+const m3TechByStage = new Map();
+function m3SetTech(stage, text) {
+  if (!stage) return;
+  if (typeof text === "string" && text) m3TechByStage.set(stage, text);
+  else m3TechByStage.delete(stage);
+  const lines = [];
+  for (const [key, value] of m3TechByStage) lines.push(key + ": " + value);
+  showTech("m3-tech-wrap", "m3-tech", lines.join("\n"));
+}
+function m3ResetTech() {
+  m3TechByStage.clear();
+  showTech("m3-tech-wrap", "m3-tech", "");
 }
 function m3WriteSetAllow() {
   const raw = byId("m3-write-set") && typeof byId("m3-write-set").value === "string" ? byId("m3-write-set").value : "";
@@ -2793,7 +2811,8 @@ async function m3OpenTask() {
   m3SetState("m3-candidate-state", "");
   m3SetState("m3-evidence-state", "");
   m3SetState("m3-task-state", "Opening the M3 task…");
-  m3SetTech("task " + taskID + " · baseline " + baseline);
+  m3ResetTech();
+  m3SetTech("open", "task " + taskID + " · baseline " + baseline);
   try {
     const { status, body } = await api("/api/m3/tasks", {
       method: "POST",
@@ -2804,7 +2823,7 @@ async function m3OpenTask() {
       renderM3Task(byId("m3-task"), body.task);
       renderM3Run(byId("m3-gate"), null);
       m3SetState("m3-task-state", "Task " + (body.outcome === "found" ? "found" : "opened") + ".");
-      m3SetTech("task " + m3TaskID + " · outcome " + body.outcome + " · status " + status);
+      m3SetTech("open", "task " + m3TaskID + " · outcome " + body.outcome + " · status " + status);
       m3SetState("m3-run-state", "No run started from this page.");
       return;
     }
@@ -2831,7 +2850,7 @@ async function m3StartTurn() {
   m3SetState("m3-evidence-state", "");
   renderM3Run(byId("m3-gate"), null);
   m3SetState("m3-run-state", "Starting one turn…");
-  m3SetTech("task " + m3TaskID + " · turn operation " + operationID);
+  m3SetTech("turn", "task " + m3TaskID + " · turn operation " + operationID);
   try {
     const { status, body } = await api("/api/m3/tasks/" + encodeURIComponent(m3TaskID) + "/turns", {
       method: "POST",
@@ -2841,7 +2860,7 @@ async function m3StartTurn() {
       m3RunID = body.run.run_id;
       renderM3Run(byId("m3-gate"), body.run);
       m3SetState("m3-run-state", "Turn " + (body.outcome === "replayed" ? "already started" : "started") + ". Polling the run read every " + (M3_POLL_INTERVAL_MS / 1000) + " s until the gate leaves running; this is a read poll, not an event stream.");
-      m3SetTech("run " + m3RunID + " · outcome " + body.outcome + " · status " + status);
+      m3SetTech("run", "run " + m3RunID + " · outcome " + body.outcome + " · status " + status);
       m3SchedulePoll();
       return;
     }
@@ -2870,16 +2889,16 @@ async function m3PollRun() {
       const gate = body.run.gate || null;
       if (m3GateTerminal(gate)) {
         m3SetState("m3-run-state", "Gate " + gate.status + " · verification " + (gate.verification || "not recorded") + ". Read the candidate and evidence next; a gate is not a human decision.");
-        m3SetTech("run " + runID + " · gate " + gate.status);
+        m3SetTech("gate", "run " + runID + " · gate " + gate.status);
         return;
       }
       if (m3PollCount >= M3_POLL_LIMIT) {
         m3SetState("m3-run-state", "Stopped polling after " + M3_POLL_LIMIT + " reads: the gate is still running. Read the run again when the precheck has finished.");
-        m3SetTech("run " + runID + " · gate still running");
+        m3SetTech("gate", "run " + runID + " · gate still running");
         return;
       }
       m3SetState("m3-run-state", "Run state " + (body.run.state || "unknown") + " · gate " + (gate ? (gate.status || "unknown") : "not recorded") + " (poll " + m3PollCount + ").");
-      m3SetTech("run " + runID);
+      m3SetTech("run", "run " + runID + " · state " + (body.run.state || "unknown"));
       m3SchedulePoll();
       return;
     }
@@ -2892,14 +2911,14 @@ async function m3PollRun() {
 async function m3ReadCandidate() {
   if (!m3TaskID) { m3SetState("m3-candidate-state", "Open a task first."); return; }
   m3SetState("m3-candidate-state", "Reading the live candidate…");
-  m3SetTech("task " + m3TaskID + " · candidate read");
+  m3SetTech("candidate", "task " + m3TaskID + " · candidate read");
   try {
     const { status, body } = await api("/api/m3/tasks/" + encodeURIComponent(m3TaskID) + "/candidate");
     if (body && body.outcome === "found" && body.candidate) {
       m3Candidate = body.candidate;
       renderM3Candidate(byId("m3-candidate"), body.candidate);
       m3SetState("m3-candidate-state", "Candidate read. " + m3CandidateFacts(body.candidate).join(" · ") + ". The diff is plain text; it is not executed, applied or rendered as HTML here.");
-      m3SetTech("task " + m3TaskID + " · status " + status);
+      m3SetTech("candidate", "task " + m3TaskID + " · status " + status);
       return;
     }
     m3Candidate = null;
@@ -2912,14 +2931,14 @@ async function m3ReadCandidate() {
 async function m3ReadEvidence() {
   if (!m3TaskID) { m3SetState("m3-evidence-state", "Open a task first."); return; }
   m3SetState("m3-evidence-state", "Reading the five-class evidence…");
-  m3SetTech("task " + m3TaskID + " · evidence read");
+  m3SetTech("evidence", "task " + m3TaskID + " · evidence read");
   try {
     const { status, body } = await api("/api/m3/tasks/" + encodeURIComponent(m3TaskID) + "/evidence");
     if (body && body.outcome === "evidence" && body.classes && typeof body.classes === "object") {
       m3Evidence = body;
       renderM3Evidence(byId("m3-evidence"), body);
       m3SetState("m3-evidence-state", "Evidence read: " + Object.keys(body.classes).length + " class(es). Status and digest are the Agent's; content is summarised by top-level key only.");
-      m3SetTech("task " + m3TaskID + " · status " + status);
+      m3SetTech("evidence", "task " + m3TaskID + " · status " + status);
       return;
     }
     m3Evidence = null;
