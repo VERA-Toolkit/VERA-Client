@@ -200,6 +200,7 @@ export function runAccessibilityRenderSmoke() {
     expect("first-screen draft status is human", !init.includes("\"Pending draft operation \" + pendingCreate"));
     expect("first-screen unsent input status is human", !init.includes("\"Unsent input operation \" + pending.operation_id"));
     expect("first-screen technical ids use the tech disclosure", init.includes("showTech(\"review-tech-wrap\"") && init.includes("showTech(\"create-tech-wrap\"") && init.includes("showTech(\"send-tech-wrap\""));
+    expect("M3 status lines are human and technical facts stay collapsed", page.includes('m3SetState("m3-run-state", "Starting one turn…")') && page.includes('m3SetState("m3-task-state", "Opening the M3 task…")') && page.includes('m3SetTech("run " + m3RunID'));
     const turnBlock = slice(page, "async function startTurn(", "function retryTurn(");
     expect("turn start status line is human", turnBlock.includes("Starting the turn…") && !/turn-state"\)\.textContent\s*=\s*"Starting turn with operation/.test(turnBlock));
     expect("turn start details collapse turn/input/run ids", turnBlock.includes("showTech(\"turn-tech-wrap\", \"turn-tech\"") && turnBlock.includes("turn.input_operation_id") && turnBlock.includes("turn.run_id"));
@@ -317,8 +318,43 @@ export function runAccessibilityRenderSmoke() {
     expect("focus is restored after the transcript is rebuilt", restoreAt > replaceAt);
     expect("tool chips carry a stable focus key", page.includes('chip.setAttribute("data-focus-key", "tool:" + key)'));
     expect("technical disclosures carry a focus key", page.includes('details.setAttribute("data-focus-key"'));
-    expect("assistant links carry a focus key", page.includes('link.setAttribute("data-focus-key"'));
+    expect("assistant links carry a focus key with href and text", page.includes('link.setAttribute("data-focus-key", "link:" + href + ":" + link.textContent)'));
+    const convWithStamp = conv.indexOf("stampTranscriptFocusKeys(transcript)");
+    expect("focus keys are stamped for uniqueness before restore", convWithStamp >= 0 && conv.indexOf("restoreTranscriptFocus(focusKey)") > convWithStamp);
     expect("renderConversation restores focus on every path that rebuilds", (conv.match(/restoreTranscriptFocus\(focusKey\)/g) || []).length >= 1);
+  });
+
+  check("same-text links keep distinct focus keys across a rebuild", () => {
+    const markdownSource = slice(page, "// MARKDOWN RENDERER START", "// MARKDOWN RENDERER END");
+    const markdown = new Function("document", markdownSource + "\nreturn { markdownInlineNodes };")(fakeDocument());
+    const nodes = markdown.markdownInlineNodes("[docs](https://example.com/a) and [docs](https://example.com/b)");
+    const links = nodes.filter((node) => node.tag === "a");
+    expect("two same-text links are rendered", links.length === 2);
+    const keys = links.map((link) => link.getAttribute("data-focus-key"));
+    expect("first link key carries its own href and text", keys[0] === "link:https://example.com/a:docs");
+    expect("second link key carries its own href and text", keys[1] === "link:https://example.com/b:docs");
+    expect("same-text links have distinct keys by href", keys[0] !== keys[1]);
+    const stampSource = slice(page, "function stampTranscriptFocusKeys(", "function renderConversation()");
+    const makeNode = (base) => ({
+      attrs: { "data-focus-key": base },
+      getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; },
+      setAttribute(name, value) { this.attrs[name] = String(value); },
+    });
+    const first = makeNode("link:https://example.com/x:docs");
+    const second = makeNode("link:https://example.com/x:docs");
+    const other = makeNode("link:https://example.com/y:docs");
+    const transcript = { querySelectorAll: () => [first, second, other] };
+    const stamp = new Function(stampSource + "\nreturn { stampTranscriptFocusKeys };")().stampTranscriptFocusKeys;
+    stamp(transcript);
+    expect("identical base keys get distinct ordinals", first.getAttribute("data-focus-key") === "link:https://example.com/x:docs#0" && second.getAttribute("data-focus-key") === "link:https://example.com/x:docs#1");
+    expect("different hrefs keep independent ordinals", other.getAttribute("data-focus-key") === "link:https://example.com/y:docs#0");
+    const focused = [];
+    const occurrence = (key) => ({ tagName: "A", attrs: { "data-focus-key": key }, getAttribute(name) { return this.attrs[name]; }, focus() { focused.push(key); } });
+    const occurrenceNodes = [occurrence("link:x#0"), occurrence("link:x#1")];
+    const restoreSource = slice(page, "function restoreTranscriptFocus(", "function stampTranscriptFocusKeys(");
+    const restore = new Function("byId", restoreSource + "\nreturn { restoreTranscriptFocus };")((id) => (id === "transcript" ? { querySelectorAll: () => occurrenceNodes } : null)).restoreTranscriptFocus;
+    restore("link:x#1");
+    expect("restore focuses the exact keyed occurrence, not the first match", focused.length === 1 && focused[0] === "link:x#1");
   });
 
   // Drawer toggles keep Review/M3 and Sessions reachable at every viewport.
@@ -342,11 +378,118 @@ export function runAccessibilityRenderSmoke() {
     expect("sidebar toggle is wired", page.includes('byId("toggle-sidebar").addEventListener("click"'));
     expect("sidebar toggle updates aria-expanded", page.includes('setAttribute("aria-expanded"') && page.includes("sidebar-open"));
     expect("review toggle updates aria-expanded", page.includes("review-open") && page.includes("setReviewOpen("));
-    expect("drawers close on Escape without fighting the stop shortcut", page.includes('if (event.key !== "Escape" || event.defaultPrevented) return;\n    closeDrawers();'));
+    expect("drawers close on Escape through the single global handler", page.includes('document.addEventListener("keydown", handleGlobalKeydown)') && (page.match(/closeDrawers\(\)/g) || []).length >= 2);
+    const stopSource = slice(page, "// STOP CONTROL START", "// STOP CONTROL END");
+    expect("drawer Escape is handled before the stop shortcut", stopSource.indexOf("if (anyDrawerOpen())") >= 0 && stopSource.indexOf("if (anyDrawerOpen())") < stopSource.indexOf("stopRun()"));
+    expect("drawer Escape consumes the event and closes drawers", /if \(anyDrawerOpen\(\)\) \{[\s\S]*?event\.preventDefault\(\);[\s\S]*?closeDrawers\(\);[\s\S]*?return;/.test(stopSource));
+    expect("only one Escape handler decides (no separate closing listener)", !page.includes('document.addEventListener("keydown", (event) => {\n    if (event.key !== "Escape" || event.defaultPrevented) return;\n    closeDrawers();'));
+    expect("M3 panel has a technical identifiers disclosure", page.includes('id="m3-tech-wrap"') && page.includes('id="m3-tech"'));
+    expect("M3 status lines keep task/run ids out of the live text", !page.includes('"Opening task " + taskID') && !page.includes('"Starting one turn for task " + m3TaskID') && !page.includes('"Run " + m3RunID + " " + body.outcome'));
+    expect("M3 technical details collapse task/run/status facts", page.includes('m3SetTech("task " + taskID') && page.includes('m3SetTech("run " + m3RunID') && page.includes('m3SetTech("task " + m3TaskID'));
     const toggleHiddenAt = css.indexOf(".nav-toggle { display: none; }");
     const media720At = css.indexOf("@media (max-width: 720px) {");
     expect("sidebar toggle is hidden on wide screens", toggleHiddenAt >= 0 && media720At > toggleHiddenAt);
     expect("review toggle is not hidden globally", !/^#toggle-review\s*\{[^}]*display:\s*none/m.test(css));
+  });
+
+  // Drawer Escape must not also reach the stop-run shortcut.
+  check("drawer Escape closes the drawer instead of stopping a live run", () => {
+    const stopSource = slice(page, "// STOP CONTROL START", "// STOP CONTROL END");
+    const drawerSource = slice(page, "function setReviewOpen(", "(async function init() {");
+    const build = () => {
+      const classes = new Set();
+      const app = { classList: { contains: (c) => classes.has(c), toggle: (c, on) => { if (on) classes.add(c); else classes.delete(c); } } };
+      const elements = {};
+      for (const id of ["toggle-review", "toggle-sidebar", "text"]) {
+        elements[id] = { id, attrs: {}, focused: 0, setAttribute(name, value) { this.attrs[name] = String(value); }, focus() { this.focused += 1; } };
+      }
+      elements.stop = { disabled: false };
+      elements["stop-state"] = { textContent: "" };
+      elements["status-tech"] = { textContent: "" };
+      elements["status-tech-wrap"] = { hidden: true };
+      const document = { querySelector: (sel) => (sel === ".app" ? app : null) };
+      const apiCalls = [];
+      let run = null;
+      const factory = new Function("deps", `
+        let selected = deps.initialSelected;
+        const byId = deps.byId;
+        const document = deps.document;
+        const renameEditor = deps.renameEditor;
+        const activeRunFor = deps.activeRunFor;
+        const api = deps.api;
+        const newOperationId = deps.newOperationId;
+        const closeStream = deps.closeStream;
+        const refreshSessionReads = deps.refreshSessionReads;
+        const refusalText = deps.refusalText;
+        ${stopSource}
+        ${drawerSource}
+        return { handleGlobalKeydown };
+      `);
+      const control = factory({
+        initialSelected: "s-1",
+        byId: (id) => elements[id],
+        document,
+        renameEditor: { isEditing: () => false },
+        activeRunFor: () => run,
+        api: (path, init) => { apiCalls.push({ path, init }); return new Promise(() => {}); },
+        newOperationId: () => "op-stop-1",
+        closeStream: () => {},
+        refreshSessionReads: async () => {},
+        refusalText: (r) => String(r || "refused"),
+      });
+      const pressEscape = () => {
+        const ev = { key: "Escape", defaultPrevented: false, stopped: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() { this.stopped = true; } };
+        control.handleGlobalKeydown(ev);
+        return ev;
+      };
+      return { classes, elements, apiCalls, pressEscape, setRun: (value) => { run = value; } };
+    };
+
+    // 1. Review drawer open, active run streaming: Escape closes the drawer only.
+    const review = build();
+    review.setRun({ runId: "run-1", sessionId: "s-1", state: "streaming", terminal: false });
+    review.classes.add("review-open");
+    review.elements["toggle-review"].attrs["aria-expanded"] = "true";
+    const ev1 = review.pressEscape();
+    expect("review drawer: Escape is consumed", ev1.defaultPrevented === true && ev1.stopped === true);
+    expect("review drawer: no Stop request is sent", review.apiCalls.length === 0);
+    expect("review drawer: runStop fields untouched", review.elements["stop-state"].textContent === "");
+    expect("review drawer: drawer class is cleared", review.classes.has("review-open") === false);
+    expect("review drawer: toggle aria-expanded resets", review.elements["toggle-review"].attrs["aria-expanded"] === "false");
+    expect("review drawer: focus returns to the review toggle", review.elements["toggle-review"].focused === 1 && review.elements.text.focused === 0);
+
+    // 2. Sidebar drawer open: same isolation.
+    const sidebar = build();
+    sidebar.setRun({ runId: "run-2", sessionId: "s-1", state: "streaming", terminal: false });
+    sidebar.classes.add("sidebar-open");
+    sidebar.elements["toggle-sidebar"].attrs["aria-expanded"] = "true";
+    const ev2 = sidebar.pressEscape();
+    expect("sidebar drawer: no Stop request is sent", ev2.defaultPrevented === true && sidebar.apiCalls.length === 0);
+    expect("sidebar drawer: class cleared and aria-expanded reset", !sidebar.classes.has("sidebar-open") && sidebar.elements["toggle-sidebar"].attrs["aria-expanded"] === "false");
+    expect("sidebar drawer: focus returns to the sidebar toggle", sidebar.elements["toggle-sidebar"].focused === 1 && sidebar.elements.text.focused === 0);
+
+    // 3. Both drawers open: both close, no Stop.
+    const both = build();
+    both.setRun({ runId: "run-3", sessionId: "s-1", state: "streaming", terminal: false });
+    both.classes.add("review-open");
+    both.classes.add("sidebar-open");
+    both.pressEscape();
+    expect("both drawers: both close without a Stop", both.classes.size === 0 && both.apiCalls.length === 0 && both.elements["toggle-sidebar"].focused === 1);
+
+    // 4. No drawer, active run: Escape still stops the run and focuses the input.
+    const closed = build();
+    const run = { runId: "run-4", sessionId: "s-1", state: "streaming", terminal: false };
+    closed.setRun(run);
+    const ev4 = closed.pressEscape();
+    expect("no drawer: Escape still sends one Stop", ev4.defaultPrevented === true && closed.apiCalls.length === 1 && /\/runs\/run-4\/stop$/.test(closed.apiCalls[0].path));
+    expect("no drawer: the same operation id is used for Stop", JSON.parse(closed.apiCalls[0].init.body).operation_id === "op-stop-1");
+    expect("no drawer: focus returns to the input", closed.elements.text.focused === 1);
+
+    // 5. No drawer, no active run: Escape does nothing.
+    const idle = build();
+    idle.setRun(null);
+    idle.pressEscape();
+    expect("no drawer and no run: no Stop is sent", idle.apiCalls.length === 0 && idle.elements.text.focused === 0);
   });
 
   // M3 tokens: roles, containers, state layers, type and spacing scales; no dead --shadow.

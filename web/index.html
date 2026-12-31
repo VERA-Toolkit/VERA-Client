@@ -693,6 +693,10 @@ legend { padding: 0 4px; color: var(--ink-2); font-size: 12px; font-weight: 600;
       <summary><span>M3 controlled change</span> <span class="tag">task</span></summary>
       <div class="rail-body">
         <p id="m3-state" class="status small" role="status" aria-live="polite">No M3 task opened from this page yet. Tasks, runs, candidates and evidence are Agent process state: an Agent restart loses them.</p>
+        <details id="m3-tech-wrap" class="tech-ids" hidden>
+          <summary>Technical identifiers</summary>
+          <p id="m3-tech" class="tech-id"></p>
+        </details>
 
         <label for="m3-task-id">Task id</label>
         <input id="m3-task-id" type="text" autocomplete="off" spellcheck="false" placeholder="demo-task-2">
@@ -1693,6 +1697,21 @@ function restoreTranscriptFocus(key) {
     return;
   }
 }
+// stampTranscriptFocusKeys appends a per-render ordinal to every focus key in
+// document order, so two controls with the same base key (for example two
+// links with the same text and URL, or two identical tool chips) still have
+// distinct keys and focus stays on the exact control the user was on.
+function stampTranscriptFocusKeys(transcript) {
+  if (!transcript || typeof transcript.querySelectorAll !== "function") return;
+  const seen = new Map();
+  for (const node of transcript.querySelectorAll("[data-focus-key]")) {
+    const base = typeof node.getAttribute === "function" ? node.getAttribute("data-focus-key") || "" : "";
+    if (!base) continue;
+    const count = seen.get(base) || 0;
+    seen.set(base, count + 1);
+    if (typeof node.setAttribute === "function") node.setAttribute("data-focus-key", base + "#" + count);
+  }
+}
 function renderConversation() {
   const transcript = byId("transcript");
   const focusKey = captureTranscriptFocus();
@@ -1746,6 +1765,7 @@ function renderConversation() {
   }
   const pending = readPendingTurn();
   byId("retry-turn").hidden = !(pending && pending.session_id === selected);
+  stampTranscriptFocusKeys(transcript);
   restoreTranscriptFocus(focusKey);
 }
 function runsForSelected() {
@@ -1836,7 +1856,7 @@ function markdownInlineNodes(text) {
           link.setAttribute("target", "_blank");
           link.setAttribute("rel", "noopener noreferrer");
           for (const node of markdownInlineNodes(match[1])) link.append(node);
-          if (typeof link.setAttribute === "function") link.setAttribute("data-focus-key", "link:" + link.textContent);
+          if (typeof link.setAttribute === "function") link.setAttribute("data-focus-key", "link:" + href + ":" + link.textContent);
           nodes.push(link);
         } else {
           buffer += match[0];
@@ -2365,8 +2385,22 @@ function setStatusTech(text) {
   if (tech) tech.textContent = text || "";
   if (wrap) wrap.hidden = !text;
 }
+// anyDrawerOpen reports whether the review rail or the session sidebar is open
+// as a drawer. Escape must close an open drawer before it can reach the Stop
+// shortcut, otherwise one keypress would both close the drawer and stop a run.
+function anyDrawerOpen() {
+  if (typeof document === "undefined" || !document || typeof document.querySelector !== "function") return false;
+  const app = document.querySelector(".app");
+  return !!(app && app.classList && (app.classList.contains("review-open") || app.classList.contains("sidebar-open")));
+}
 function handleGlobalKeydown(event) {
   if (event.key !== "Escape" || event.defaultPrevented) return;
+  if (anyDrawerOpen()) {
+    event.preventDefault();
+    if (typeof event.stopPropagation === "function") event.stopPropagation();
+    closeDrawers();
+    return;
+  }
   if (renameEditor.isEditing() || !selected) return;
   const run = activeRunFor(selected);
   if (!run) return;
@@ -2724,6 +2758,9 @@ function m3SetState(id, text) {
   const node = byId(id);
   if (node) node.textContent = text;
 }
+function m3SetTech(text) {
+  showTech("m3-tech-wrap", "m3-tech", text);
+}
 function m3WriteSetAllow() {
   const raw = byId("m3-write-set") && typeof byId("m3-write-set").value === "string" ? byId("m3-write-set").value : "";
   return raw.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
@@ -2755,7 +2792,8 @@ async function m3OpenTask() {
   m3SetState("m3-run-state", "");
   m3SetState("m3-candidate-state", "");
   m3SetState("m3-evidence-state", "");
-  m3SetState("m3-task-state", "Opening task " + taskID + " at " + baseline + "…");
+  m3SetState("m3-task-state", "Opening the M3 task…");
+  m3SetTech("task " + taskID + " · baseline " + baseline);
   try {
     const { status, body } = await api("/api/m3/tasks", {
       method: "POST",
@@ -2765,7 +2803,8 @@ async function m3OpenTask() {
       m3TaskID = typeof body.task.task_id === "string" && body.task.task_id ? body.task.task_id : taskID;
       renderM3Task(byId("m3-task"), body.task);
       renderM3Run(byId("m3-gate"), null);
-      m3SetState("m3-task-state", "Task " + m3TaskID + " " + body.outcome + " (status " + status + ").");
+      m3SetState("m3-task-state", "Task " + (body.outcome === "found" ? "found" : "opened") + ".");
+      m3SetTech("task " + m3TaskID + " · outcome " + body.outcome + " · status " + status);
       m3SetState("m3-run-state", "No run started from this page.");
       return;
     }
@@ -2791,7 +2830,8 @@ async function m3StartTurn() {
   m3SetState("m3-candidate-state", "");
   m3SetState("m3-evidence-state", "");
   renderM3Run(byId("m3-gate"), null);
-  m3SetState("m3-run-state", "Starting one turn for task " + m3TaskID + " with operation " + operationID + "…");
+  m3SetState("m3-run-state", "Starting one turn…");
+  m3SetTech("task " + m3TaskID + " · turn operation " + operationID);
   try {
     const { status, body } = await api("/api/m3/tasks/" + encodeURIComponent(m3TaskID) + "/turns", {
       method: "POST",
@@ -2800,7 +2840,8 @@ async function m3StartTurn() {
     if ((body.outcome === "started" || body.outcome === "replayed") && body.run && body.run.run_id) {
       m3RunID = body.run.run_id;
       renderM3Run(byId("m3-gate"), body.run);
-      m3SetState("m3-run-state", "Run " + m3RunID + " " + body.outcome + " (status " + status + "). Polling GET .../runs/" + m3RunID + " every " + (M3_POLL_INTERVAL_MS / 1000) + " s until the gate leaves running; this is a read poll, not an event stream.");
+      m3SetState("m3-run-state", "Turn " + (body.outcome === "replayed" ? "already started" : "started") + ". Polling the run read every " + (M3_POLL_INTERVAL_MS / 1000) + " s until the gate leaves running; this is a read poll, not an event stream.");
+      m3SetTech("run " + m3RunID + " · outcome " + body.outcome + " · status " + status);
       m3SchedulePoll();
       return;
     }
@@ -2828,14 +2869,17 @@ async function m3PollRun() {
       renderM3Run(byId("m3-gate"), body.run);
       const gate = body.run.gate || null;
       if (m3GateTerminal(gate)) {
-        m3SetState("m3-run-state", "Run " + runID + " gate " + gate.status + " · verification " + (gate.verification || "not recorded") + ". Read the candidate and evidence next; a gate is not a human decision.");
+        m3SetState("m3-run-state", "Gate " + gate.status + " · verification " + (gate.verification || "not recorded") + ". Read the candidate and evidence next; a gate is not a human decision.");
+        m3SetTech("run " + runID + " · gate " + gate.status);
         return;
       }
       if (m3PollCount >= M3_POLL_LIMIT) {
-        m3SetState("m3-run-state", "Stopped polling run " + runID + " after " + M3_POLL_LIMIT + " reads: the gate is still running. Read the run again when the precheck has finished.");
+        m3SetState("m3-run-state", "Stopped polling after " + M3_POLL_LIMIT + " reads: the gate is still running. Read the run again when the precheck has finished.");
+        m3SetTech("run " + runID + " · gate still running");
         return;
       }
-      m3SetState("m3-run-state", "Run " + runID + " state " + (body.run.state || "unknown") + " · gate " + (gate ? (gate.status || "unknown") : "not recorded") + " (poll " + m3PollCount + ").");
+      m3SetState("m3-run-state", "Run state " + (body.run.state || "unknown") + " · gate " + (gate ? (gate.status || "unknown") : "not recorded") + " (poll " + m3PollCount + ").");
+      m3SetTech("run " + runID);
       m3SchedulePoll();
       return;
     }
@@ -2847,13 +2891,15 @@ async function m3PollRun() {
 }
 async function m3ReadCandidate() {
   if (!m3TaskID) { m3SetState("m3-candidate-state", "Open a task first."); return; }
-  m3SetState("m3-candidate-state", "Reading the live candidate of task " + m3TaskID + "…");
+  m3SetState("m3-candidate-state", "Reading the live candidate…");
+  m3SetTech("task " + m3TaskID + " · candidate read");
   try {
     const { status, body } = await api("/api/m3/tasks/" + encodeURIComponent(m3TaskID) + "/candidate");
     if (body && body.outcome === "found" && body.candidate) {
       m3Candidate = body.candidate;
       renderM3Candidate(byId("m3-candidate"), body.candidate);
-      m3SetState("m3-candidate-state", "Candidate read (status " + status + "). " + m3CandidateFacts(body.candidate).join(" · ") + ". The diff is plain text; it is not executed, applied or rendered as HTML here.");
+      m3SetState("m3-candidate-state", "Candidate read. " + m3CandidateFacts(body.candidate).join(" · ") + ". The diff is plain text; it is not executed, applied or rendered as HTML here.");
+      m3SetTech("task " + m3TaskID + " · status " + status);
       return;
     }
     m3Candidate = null;
@@ -2865,13 +2911,15 @@ async function m3ReadCandidate() {
 }
 async function m3ReadEvidence() {
   if (!m3TaskID) { m3SetState("m3-evidence-state", "Open a task first."); return; }
-  m3SetState("m3-evidence-state", "Reading the five-class evidence of task " + m3TaskID + "…");
+  m3SetState("m3-evidence-state", "Reading the five-class evidence…");
+  m3SetTech("task " + m3TaskID + " · evidence read");
   try {
     const { status, body } = await api("/api/m3/tasks/" + encodeURIComponent(m3TaskID) + "/evidence");
     if (body && body.outcome === "evidence" && body.classes && typeof body.classes === "object") {
       m3Evidence = body;
       renderM3Evidence(byId("m3-evidence"), body);
-      m3SetState("m3-evidence-state", "Evidence read (status " + status + "): " + Object.keys(body.classes).length + " class(es). Status and digest are the Agent's; content is summarised by top-level key only.");
+      m3SetState("m3-evidence-state", "Evidence read: " + Object.keys(body.classes).length + " class(es). Status and digest are the Agent's; content is summarised by top-level key only.");
+      m3SetTech("task " + m3TaskID + " · status " + status);
       return;
     }
     m3Evidence = null;
@@ -3375,10 +3423,6 @@ function closeDrawers() {
     setReviewOpen(open);
     const panel = document.querySelector(".review-panel");
     if (open && panel) panel.open = true;
-  });
-  document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || event.defaultPrevented) return;
-    closeDrawers();
   });
   byId("send-form").addEventListener("submit", sendInput);
   byId("stop").addEventListener("click", stopRun);
