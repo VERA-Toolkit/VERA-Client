@@ -345,14 +345,22 @@ func marshalReviewCreateBody(operationID string, manifest json.RawMessage, evide
 	return body.Bytes(), nil
 }
 
-// normalizeReviewEvidence validates, trims and de-duplicates the five evidence
-// classes and enforces the shared packet bounds. An accept needs a reference
-// and non-blank content in every class; reject may carry none. The Agent
-// re-validates the same rules, so this only prevents an unusable packet from
-// being sent.
+// normalizeReviewEvidence validates, trims and de-duplicates any caller-supplied
+// evidence and enforces the shared packet bounds. Caller evidence is optional
+// for an accept: an empty list is forwarded unchanged so a controlled-change
+// Agent derives its canonical five-class packet, while a legacy task's Agent
+// still refuses it. Any supplied partial, unknown-kind, duplicate,
+// empty-reference or over-bound evidence is refused locally; reject may carry
+// none. The Agent re-validates every supplied packet.
 func normalizeReviewEvidence(refs []ReviewEvidenceRef, decision string) ([]ReviewEvidenceRef, error) {
 	if !reviewDecisionValid(decision) {
 		return nil, fmt.Errorf("client sender: decision must be accept or reject")
+	}
+	// Current Agent contract: the module derives the canonical five-class
+	// packet itself for controlled-change accepts; caller evidence is optional
+	// and an absent list is forwarded so the Agent remains the authority.
+	if len(refs) == 0 {
+		return nil, nil
 	}
 	evidence := make([]ReviewEvidenceRef, 0, len(refs))
 	seen := make(map[string]bool, len(refs))
