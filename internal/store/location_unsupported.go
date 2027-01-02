@@ -2,7 +2,7 @@
 
 // SPDX-License-Identifier: Apache-2.0
 
-package client
+package store
 
 // checkLocationPlatform reports that storage-location validation is only
 // implemented on Windows. On other platforms the required volume and network

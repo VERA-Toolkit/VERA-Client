@@ -2,7 +2,7 @@
 
 // SPDX-License-Identifier: Apache-2.0
 
-package client
+package store
 
 // classifyDBError is a no-op fallback for platforms where the SQLite driver is
 // not available. Open fails earlier with a "driver unavailable" error on those
