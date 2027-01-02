@@ -36,6 +36,7 @@ import (
 	"unicode"
 
 	client "github.com/VERA-Toolkit/VERA-Client"
+	"github.com/VERA-Toolkit/VERA-Client/internal/store"
 	"github.com/VERA-Toolkit/VERA-Client/web"
 )
 
@@ -74,7 +75,7 @@ const (
 // allowed host from the request's local address.
 type Config struct {
 	AgentBaseURL string
-	Store        client.KVStore
+	Store        store.KVStore
 	ListenAddr   string
 }
 

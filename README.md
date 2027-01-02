@@ -64,9 +64,10 @@ go run ./cmd/vera-client-host --agent http://127.0.0.1:<agent-port> --listen 127
 ```text
 cmd/vera-client-host/   # 开发 Web 宿主
 internal/hostapi/       # 页面/API handler、会话转发、本地状态合并
+internal/store/         # SQLite store、存储位置校验、宿主锁与 driver 适配
 web/                    # 单页（HTML/CSS/浏览器 JS）
 web/test/               # 可执行渲染 smoke
-store.go / draft*.go    # SQLite store 与草稿/发送顺序
+store_facade.go / draft*.go  # 根包存储 facade 与草稿/发送顺序
 runwire.go / runstream.go  # M1 turn/run HTTP seam 与 SSE 读取
 reviewwire.go           # M3 人审决定 HTTP seam
 scripts/check.sh        # 门禁（含 node render smoke）

@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	client "github.com/VERA-Toolkit/VERA-Client"
+	"github.com/VERA-Toolkit/VERA-Client/internal/store"
 )
 
 // testKV is a concurrency-safe in-memory KVStore.
@@ -252,7 +253,7 @@ func (f *fakeAgent) setLookup(fn func(kind, id string) (int, string)) {
 	f.lookup = fn
 }
 
-func newHost(t *testing.T, kv client.KVStore, agentURL string) *httptest.Server {
+func newHost(t *testing.T, kv store.KVStore, agentURL string) *httptest.Server {
 	t.Helper()
 	handler, err := NewHandler(Config{AgentBaseURL: agentURL, Store: kv})
 	if err != nil {

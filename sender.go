@@ -40,14 +40,6 @@ func (e *AssociationConflictError) Error() string {
 // Unwrap makes errors.Is(err, ErrAssociationConflict) true.
 func (e *AssociationConflictError) Unwrap() error { return ErrAssociationConflict }
 
-// KVStore is the narrow store surface the sender needs; *Store implements it.
-// Get reports ErrNotFound for an absent key, and Put returns nil only after the
-// value is durable.
-type KVStore interface {
-	Get(key string) ([]byte, error)
-	Put(key string, value []byte) error
-}
-
 // SendRequest is one session input. For an existing session it names the
 // session; for the first input of a new session Mode is "new" and SessionID is
 // empty, because the Agent forms the session and admits the input in one

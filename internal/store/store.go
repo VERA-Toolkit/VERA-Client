@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-package client
+// Package store is the local client store: a SQLite-backed key-value store
+// serialized by a host-exclusive lock file. It is internal to VERA-Client; the
+// root package exposes only a facade over it.
+package store
 
 import (
 	"database/sql"
@@ -60,6 +63,14 @@ type OpenInfo struct {
 	// RecoveredUnclean is true when the previous session exited without a
 	// clean Close; existing data is left intact in that case.
 	RecoveredUnclean bool
+}
+
+// KVStore is the narrow store surface the rest of the client needs; *Store
+// implements it. Get reports ErrNotFound for an absent key, and Put returns nil
+// only after the value is durable.
+type KVStore interface {
+	Get(key string) ([]byte, error)
+	Put(key string, value []byte) error
 }
 
 // Store is a SQLite-backed key-value store serialized by a host-exclusive
